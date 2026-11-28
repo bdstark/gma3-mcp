@@ -68,12 +68,13 @@ async function typeNoByGuid(guid: string): Promise<number | undefined> {
 
 const escapeRe = (v: string) => v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-const cleanup = { armed: false, guids: [] as string[] };
+// fixture: FID 994 is ours to delete; set only after the first test proved it free (the type tests never set it).
+const cleanup = { armed: false, fixture: false, guids: [] as string[] };
 
 after(async () => {
   if (!liveEnabled || !exclusive || !cleanup.armed) return;
   try {
-    const f = await fixture994();
+    const f = cleanup.fixture ? await fixture994() : undefined;
     if (f && typeof f.name === "string" && f.name.startsWith(MARK)) await call("gma3_patch_remove", { fids: [FID], exclusive: true });
     for (const g of [...cleanup.guids].reverse()) {
       const no = await typeNoByGuid(g);
@@ -99,6 +100,7 @@ liveTest("SU-03 fixture-type tools: search, import, refuse a duplicate, remove w
   assert.deepEqual([fogEntry.inShow, fanEntry.inShow], [[], []], "the disposable show must not have Generic Fog or Fan yet");
   assert.equal(await fixture994(), undefined, `FID ${FID} must be free in the disposable show`);
   cleanup.armed = true;
+  cleanup.fixture = true;
 
   const fog = ok(await call("gma3_patch_import", { file: FOG, exclusive: true }), "import Fog");
   cleanup.guids.push(fog.type.guid);
@@ -130,6 +132,7 @@ liveTest("SU-03 fixture-type tools: search, import, refuse a duplicate, remove w
   assert.match(used.result.summary, new RegExp(`used by 1 fixture\\(s\\) \\(${FID}\\)`));
 
   ok(await call("gma3_patch_remove", { fids: [FID], exclusive: true }), "remove FID 994");
+  cleanup.fixture = false;
   ok(await call("gma3_patch_remove_type", { type: fan.type.no - 1, exclusive: true }), "remove Fan");
   cleanup.guids = [];
   const types = await call("gma3_patch_types", {});
