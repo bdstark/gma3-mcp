@@ -19,6 +19,9 @@ jobs:
         node: [24]
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The whole history: the module lock test reads the pinned revision and checks that it is on main.
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}

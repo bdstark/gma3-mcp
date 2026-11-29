@@ -21,6 +21,7 @@ import { BridgeError, BridgeUnreachableError, type Gma3Bridge } from "../bridge.
 import { asRead, buildResult, stepFromError, unavailable, validationFailure, type OperationResult, type StepResult, type Verification } from "../results.js";
 import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
 import { runAfterSaveHook } from "../afterSave.js";
+import { BUSY_RETRY, isBusyRefusal } from "../busy.js";
 
 export interface ShowFile {
   name: string;
@@ -189,7 +190,12 @@ export async function saveShow(ctx: ToolContext, raw: Record<string, unknown>): 
     let foreign: Modal | undefined;
     let unknownModal: string | undefined;
     let unread = 0;
-    while (Date.now() - t0 < timeoutMs) {
+    // The expected dialog was seen; the last answer to it that was refused (it was not clicked by this call).
+    let asked = false;
+    let answerError: unknown;
+    let busySince: number | undefined;
+    let deadline = t0 + timeoutMs;
+    while (Date.now() < deadline) {
       await sleep(POLL_MS);
       let now: ShowFiles;
       try {
@@ -209,13 +215,21 @@ export async function saveShow(ctx: ToolContext, raw: Record<string, unknown>): 
       if (now.modal) {
         const ours = !answered && expect && now.modal.title === expect && dialogTarget(expect, now.modal.text) === to;
         if (ours) {
+          asked = true;
           try {
             await ctx.bridge.request("show.answer", { expectTitle: expect, expectTarget: to, button: "OK", exclusive: true }, t);
             answered = true;
+            answerError = undefined;
+            // An answer that had to wait still leaves the whole time for the write.
+            if (busySince !== undefined) deadline = Math.max(deadline, Date.now() + timeoutMs);
             steps.push({ name: "confirm", status: "succeeded", op: "show.answer", detail: { title: expect, text: now.modal.text ?? null, clicked: "OK" } });
           } catch (err) {
-            steps.push(stepFromError("confirm", err, { op: "show.answer", detail: { title: expect, target: to } }));
-            break;
+            answerError = err;
+            // Someone owns the console input: nothing was clicked. The dialog is read again and answered, bounded, when
+            // they are done; the queued SaveShow must not be left behind an open dialog.
+            if (!isBusyRefusal(err)) break;
+            busySince ??= Date.now();
+            deadline = Math.max(t0 + timeoutMs, busySince + BUSY_RETRY.waitMs);
           }
           continue;
         }
@@ -235,10 +249,19 @@ export async function saveShow(ctx: ToolContext, raw: Record<string, unknown>): 
       }
     }
 
+    if (answerError !== undefined) {
+      const step = stepFromError("confirm", answerError, { op: "show.answer", detail: { title: expect, target: to } });
+      // The dialog went away while the answer was refused and the save completed: the operator confirmed it.
+      const done = lastOk && last && !last.modal && proves(last.files.find((f) => same(f.name, to))) && same(last.current, to);
+      steps.push(done && isBusyRefusal(answerError) ? { ...step, status: "skipped", error: `confirmed at the console while this call's answer was refused: ${step.error}` } : step);
+    }
+
     const after = lastOk ? last : undefined;
     const written = after?.files.find((x) => same(x.name, to));
     const fresh = proves(written);
     const checked = `${to}.show written by this save (new, or a later time than ${existing?.localTime ?? "before"}) and current`;
+    const why = answerError instanceof Error ? ` (${answerError.message})` : "";
+    const notAnswered = after?.modal ? `the dialog "${expect}" is open and was not answered${why}: answer it at the console` : `the dialog "${expect}" opened, was not answered by this call${why} and is closed now`;
     let verification: Verification;
     if (foreign) {
       const otherTarget = foreign.title === expect;
@@ -253,8 +276,8 @@ export async function saveShow(ctx: ToolContext, raw: Record<string, unknown>): 
       steps.push({ name: "wait", status: "unknown", error: `whether a dialog is open cannot be read (${unknownModal}); nothing was answered` });
       verification = unavailable(`the dialog state could not be read (${unknownModal})`, checked);
     } else if (queueUncertain || (expect && !answered)) {
-      steps.push({ name: "wait", status: "unknown", error: queueUncertain ? `the reply to SaveShow was lost and no write was seen within ${timeoutMs} ms; SaveShow was not resent and may still run (check gma3_show_files)` : `the expected dialog "${expect}" did not appear within ${timeoutMs} ms` });
-      verification = unavailable(queueUncertain ? "SaveShow may have been queued (its reply was lost); no write was seen" : `no confirmation dialog appeared and no write was seen within ${timeoutMs} ms`, checked);
+      steps.push({ name: "wait", status: "unknown", error: queueUncertain ? `the reply to SaveShow was lost and no write was seen within ${timeoutMs} ms; SaveShow was not resent and may still run (check gma3_show_files)` : asked ? notAnswered : `the expected dialog "${expect}" did not appear within ${timeoutMs} ms` });
+      verification = unavailable(queueUncertain ? "SaveShow may have been queued (its reply was lost); no write was seen" : asked ? `${notAnswered}; no write was seen` : `no confirmation dialog appeared and no write was seen within ${timeoutMs} ms`, checked);
     } else {
       verification = {
         status: "mismatched",

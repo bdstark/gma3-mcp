@@ -23,6 +23,7 @@
  */
 import { z } from "zod";
 import type { Gma3Bridge } from "../bridge.js";
+import { requestWhenFree } from "../busy.js";
 import { OscSender } from "../osc.js";
 import { asRead, buildResult, notRequested, stepFromError, unavailable, validationFailure, type OperationResult, type StepResult, type Verification } from "../results.js";
 import { Validator, finiteNumber } from "../validate.js";
@@ -341,11 +342,20 @@ export async function configureOsc(ctx: ToolContext, raw: Record<string, unknown
 
     // Apply: every write is judged by the value the console answers, every add and removal by the line count. A step
     // the console did not take (or whose answer is unreadable) stops the call before anything that depends on it, and
-    // nothing is resent: the read-back decides an uncertain step.
+    // no write that may have run is resent: the read-back decides an uncertain step.
     const addIndex: number[] = [];
     let stopped: string | undefined;
     let sentUpTo = 0;
     let count = before.lines.length;
+    // The first write is refused at once while someone owns the input (nothing has changed yet). After it, a [busy]
+    // refusal must not leave input off or a line half written: the step waits, and is sent only into the configuration
+    // it was refused in (lines are addressed by number).
+    const configuration = async () => {
+      const { enableInput: i, enableOutput: o, preferredIp: p, lines } = await readOsc(ctx.bridge, t);
+      return { i, o, p, lines };
+    };
+    const write = (opName: string, args: Record<string, unknown>) =>
+      steps.some((x) => x.kind !== "read" && x.status === "succeeded") ? requestWhenFree(ctx.bridge, opName, args, t, configuration) : ctx.bridge.request(opName, args, t);
     for (const s of plan) {
       if (stopped) break;
       sentUpTo++;
@@ -355,7 +365,7 @@ export async function configureOsc(ctx: ToolContext, raw: Record<string, unknown
           continue;
         }
         if (s.kind === "add") {
-          const r = (await ctx.bridge.request("osc.addLine", { exclusive: true }, t)) as { index?: number };
+          const r = (await write("osc.addLine", { exclusive: true })) as { index?: number };
           if (r?.index !== count + 1) {
             steps.push({ name: s.name, status: typeof r?.index === "number" ? "failed" : "unknown", op: "osc.addLine", error: `the console reported line ${String(r?.index)} (expected ${count + 1})`, detail: r });
             stopped = s.name;
@@ -365,7 +375,7 @@ export async function configureOsc(ctx: ToolContext, raw: Record<string, unknown
           addIndex[s.add] = r.index;
           steps.push({ name: `add line ${r.index}`, status: "succeeded", op: "osc.addLine", detail: r });
         } else if (s.kind === "remove") {
-          const r = (await ctx.bridge.request("osc.removeLine", { index: s.index, exclusive: true }, t)) as { count?: unknown };
+          const r = (await write("osc.removeLine", { index: s.index, exclusive: true })) as { count?: unknown };
           if (r?.count !== count - 1) {
             steps.push({ name: s.name, status: typeof r?.count === "number" ? "failed" : "unknown", op: "osc.removeLine", error: typeof r?.count === "number" ? `the console has ${r.count} line(s) after the removal (expected ${count - 1}): the line was not removed` : "the console did not report the line count: whether the line was removed is decided by the read-back", detail: r });
             stopped = s.name;
@@ -376,7 +386,7 @@ export async function configureOsc(ctx: ToolContext, raw: Record<string, unknown
         } else {
           const index = s.add !== undefined ? addIndex[s.add] : s.index;
           const name = s.add !== undefined ? s.name.replace(/line new \d+/, `line ${index}`) : s.name;
-          const r = (await ctx.bridge.request("osc.set", { target: s.target, index, property: s.property, value: s.value, exclusive: true }, t)) as { value?: unknown };
+          const r = (await write("osc.set", { target: s.target, index, property: s.property, value: s.value, exclusive: true })) as { value?: unknown };
           const got = r?.value === undefined || r?.value === null ? undefined : String(r.value);
           if (got !== s.value) {
             steps.push({ name, status: got === undefined ? "unknown" : "failed", op: "osc.set", error: got === undefined ? `the console's answer for ${s.property} could not be read; the read-back decides` : `the console kept ${s.property} ${JSON.stringify(got)} (expected ${JSON.stringify(s.value)})`, detail: r });
@@ -442,7 +452,7 @@ export async function configureOsc(ctx: ToolContext, raw: Record<string, unknown
       warnings: [
         "the OSC configuration has no undo; previous holds the values before this call",
         ...(networkNotes.length && !stopped ? networkNotes.map((n) => n.replace(/would /g, "now ")) : []),
-        ...(stopped ? [`stopped at ${stopped}: nothing after it was sent and nothing was resent`] : []),
+        ...(stopped ? [`stopped at ${stopped}: nothing after it was sent and no write that may have run was resent`] : []),
         // Input switched off for a re-bind whose "on" did not succeed: reported from the read-back, never resent.
         ...(rebindOff && !rebindOn
           ? [now ? (now.enableInput === false ? "input was switched off for the re-bind and reads off now: OSC input is closed; switch it on with gma3_configure_osc enable_input: true" : `input reads ${now.enableInput === true ? "on" : "unknown"} after the re-bind's uncertain "on"`) : "input was switched off for the re-bind and its state could not be read back"]
@@ -552,10 +562,12 @@ export async function testOscInput(ctx: ToolContext, raw: Record<string, unknown
 
     // Clean up and confirm: the marker must read absent afterwards.
     let cleanup: "deleted" | "remains" | "unknown" = "unknown";
+    let deleteError = "";
     try {
-      await ctx.bridge.request("vars.delete", { scope: "user", name: MARKER }, t);
-    } catch {
-      // judged by the read below
+      await requestWhenFree(ctx.bridge, "vars.delete", { scope: "user", name: MARKER }, t);
+    } catch (err) {
+      // Judged by the read below; the reason is reported when the marker remains.
+      deleteError = ` (${err instanceof Error ? err.message : String(err)})`;
     }
     try {
       const exists = await markerState();
@@ -568,7 +580,7 @@ export async function testOscInput(ctx: ToolContext, raw: Record<string, unknown
       cleanup === "deleted"
         ? { name: "delete_marker", status: "succeeded", op: "vars.delete" }
         : cleanup === "remains"
-          ? { name: "delete_marker", status: "failed", op: "vars.delete", error: `the marker ${MARKER} is still there after the delete; ${cleanupHint}` }
+          ? { name: "delete_marker", status: "failed", op: "vars.delete", error: `the marker ${MARKER} is still there after the delete${deleteError}; ${cleanupHint}` }
           : { name: "delete_marker", status: "unknown", op: "vars.delete", error: `whether the marker ${MARKER} was deleted could not be read; if gma3_variables shows it, ${cleanupHint}` },
     );
 

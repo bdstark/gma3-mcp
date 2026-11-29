@@ -639,7 +639,16 @@ held key or an unresolved release record, of any connection), the bridge refuses
 changed context. `ping.input` reports `busy`, `interaction` and `sequence`. Reads, cleanup (`stop`, `undo.close`),
 disk-only file uploads (`patch.libraryAdd`), `input.status`, `input.sequence.status`, and the owner's `input.release`,
 `input.releaseAll`, `input.recover`, `input.end` and `input.close` are never guarded. An unresolved record (reason
-`unresolved`) keeps the bridge busy until a recover resolves it, because the key may still be down.
+`unresolved`) keeps the bridge busy until a recover resolves it, because the key may still be down. Before bridge
+0.59.0 `undo.open`, `patch.cellLayoutWrite`/`layoutCopy`/`retype`, `dmx.*`, `vars.*`, `show.save`/`answer` and `osc.*`
+were not guarded.
+
+The refusal comes before the op runs, so the server may send the same request again. A call that has not changed
+anything yet does not wait: it reports `[busy]`. Once it has, the steps that finish or undo its work wait up to 15 s
+for the owner (`src/busy.ts`): the remaining writes of `gma3_configure_osc`, `gma3_configure_dmx_output` (each sent only
+if the configuration is still the one it was refused in) and `gma3_configure_tempo_sync`, the marker's deletion in
+`gma3_test_osc_input`, the confirmation in `gma3_save_show`, and the Cancel of `gma3_patch_move` and
+`gma3_edit_phaser_recipe`. A request whose reply was lost is still never resent.
 
 `input.sequence {steps, interaction?, leaseMs?, label?}` validates every step before the first event and returns
 the sequence report (`id`, `state` `running`/`completed`/`failed`/`aborted`, `index`, `counts`, `events`,

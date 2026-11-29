@@ -36,6 +36,7 @@
  */
 import { z } from "zod";
 import { BridgeError, type Gma3Bridge } from "../bridge.js";
+import { requestWhenFree } from "../busy.js";
 import { operation, type RegisterTools, type ToolContext } from "./context.js";
 import { presetId, STEP_DEFAULTS, type PresetRead } from "./presets.js";
 import { listComplete, readLines } from "./recipes.js";
@@ -332,7 +333,8 @@ export async function createPhaserRecipe(ctx: ToolContext, raw: CreateArgs): Pro
       if (!m) return "";
       if (m.title !== UPDATE_DIALOG || !m.buttons?.some((b) => b.text === "Cancel")) return `a dialog opened (${m.title ?? "untitled"}: ${m.text ?? ""}); it was left open, answer it on the console`;
       try {
-        await bridge.request("dialog.press", { button: "Cancel", exclusive: true, ...(m.class ? { expectClass: m.class } : {}), expectTitle: m.title ?? "", expectText: m.text ?? "" }, tm);
+        // Bound to this dialog's class, title and text, so waiting out a [busy] refusal is safe.
+        await requestWhenFree(bridge, "dialog.press", { button: "Cancel", exclusive: true, ...(m.class ? { expectClass: m.class } : {}), expectTitle: m.title ?? "", expectText: m.text ?? "" }, tm);
         steps_.push({ name: "cancel_dialog", status: "succeeded", op: "dialog.press", detail: { title: m.title, text: m.text } });
         return `"${UPDATE_DIALOG}" opened (${m.text ?? ""}) and was cancelled (never OK: OK would overwrite that object with the programmer)`;
       } catch (err) {

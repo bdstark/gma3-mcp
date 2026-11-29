@@ -157,7 +157,7 @@ local my_handle     = select(4, ...)
 local socket = require("socket")
 local json   = require("json")
 
-local VERSION      = "0.58.0"
+local VERSION      = "0.59.0"
 local DEFAULT_PORT = 9800
 -- Execution policy defaults for the "lua" op (see header). Changed per start with the
 -- "luatime=<ms>" / "luasteps=<n>" tokens, or at runtime with "lua on|off".
@@ -2133,7 +2133,7 @@ local function inputSummary()
   }
 end
 
--- Interaction admission across connections (KB-05): every show/console-mutating op is refused while
+-- Interaction admission across connections (KB-05; every op since 0.59.0): every show/console-mutating op is refused while
 -- the hardkeys or control instance reports itself busy (an open interaction, a running sequence, a
 -- held key, an unresolved release, or an active surface gesture, of any connection). Returns the
 -- module's busy descriptor or nil. Reads, cleanup (undo.close, stop), disk-only file uploads

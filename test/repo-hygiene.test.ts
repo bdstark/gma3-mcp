@@ -16,6 +16,15 @@ function tracked(...paths: string[]): string[] | null {
   }
 }
 
+/** A git command's output, or null when it fails (for --is-ancestor and --verify: "no"). */
+function git(...args: string[]): string | null {
+  try {
+    return execFileSync("git", args, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+  } catch {
+    return null;
+  }
+}
+
 test("no local dependency setup is tracked: node_modules (directory or symlink) is never committed", (t) => {
   const files = tracked("node_modules");
   if (files === null) return t.skip("not a git checkout");
@@ -54,8 +63,14 @@ test("plugin/modules.lock.json matches the module bytes and versions at its pinn
   try {
     execFileSync("git", ["cat-file", "-e", `${lock.revision}^{commit}`], { cwd: root, stdio: "ignore" });
   } catch {
+    // CI checks out the whole history, so there the commit must be found: skipping would check nothing.
+    assert.ok(!process.env.CI, `pinned revision ${lock.revision} is not in this checkout: it was never pushed, or the checkout is shallow (fetch-depth: 0)`);
     return t.skip(`pinned revision ${lock.revision} is not in this git checkout (shallow clone or tarball)`);
   }
+  // A commit of a rebased or squashed branch can still be in someone's clone; only one on main can be fetched later.
+  const main = ["origin/main", "main"].find((ref) => git("rev-parse", "-q", "--verify", `${ref}^{commit}`) !== null);
+  if (main) assert.notEqual(git("merge-base", "--is-ancestor", lock.revision, main), null, `pinned revision ${lock.revision} is not on ${main}`);
+  else assert.ok(!process.env.CI, "neither origin/main nor main is in this checkout, so whether the pin is on main cannot be checked");
   for (const mod of lock.modules) {
     const bytes = execFileSync("git", ["show", `${lock.revision}:${mod.path}`], { cwd: root });
     const sha256 = createHash("sha256").update(bytes).digest("hex");
@@ -65,5 +80,12 @@ test("plugin/modules.lock.json matches the module bytes and versions at its pinn
     const api = text.match(/^local\s+API_VERSION\s*=\s*(\d+)/m)?.[1];
     assert.equal(ver, mod.version, `${mod.name}: VERSION mismatch at ${lock.revision}`);
     assert.equal(Number(api), mod.apiVersion, `${mod.name}: API_VERSION mismatch at ${lock.revision}`);
+  }
+  // Newer modules here than at the pin are reported, not failed: a change can be pinned only once it is on main.
+  const stale = lock.modules.filter((mod) => createHash("sha256").update(fs.readFileSync(path.join(root, mod.path))).digest("hex") !== mod.sha256);
+  if (stale.length) {
+    const message = `plugin/modules.lock.json is behind this checkout: ${stale.map((m) => m.name).join(", ")} changed since ${lock.revision.slice(0, 7)}; pin a revision on main that has the change`;
+    t.diagnostic(message);
+    if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `⚠️ ${message}\n`);
   }
 });

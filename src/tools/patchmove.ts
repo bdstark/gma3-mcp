@@ -23,6 +23,7 @@
  */
 import { z } from "zod";
 import { BridgeError } from "../bridge.js";
+import { requestWhenFree } from "../busy.js";
 import { asRead, compactItems, stepFromError, unavailable, validationFailure, type OperationResult, type StepResult, type Verification } from "../results.js";
 import { Validator } from "../validate.js";
 import { operation, type RegisterTools, type ToolContext } from "./context.js";
@@ -250,7 +251,8 @@ export async function patchMove(ctx: ToolContext, raw: MoveArgs): Promise<Operat
       }
       if (!open) return;
       try {
-        await bridge.request("patch.moveAnswer", { button: "Cancel", exclusive: true }, t);
+        // The bridge presses Cancel only on the Move Fixtures dialog, so waiting out a [busy] refusal is safe.
+        await requestWhenFree(bridge, "patch.moveAnswer", { button: "Cancel", exclusive: true }, t);
         // An unreadable modal state is never "closed": the copy is then left open rather than closed over a dialog.
         const w = await poll("cancel_dialog", "closing the Move Fixtures dialog", (s) => (s.modalKnown === false ? "whether the Move Fixtures dialog closed cannot be read (GetTopModal failed)" : !s.modal));
         steps.push({ ...w.step, kind: "mutation", detail: { why, ...(w.step.detail as object) } });

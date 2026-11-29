@@ -20,6 +20,7 @@
 import { z } from "zod";
 import type { Gma3Bridge } from "../bridge.js";
 import { BridgeError } from "../bridge.js";
+import { requestWhenFree } from "../busy.js";
 import { asRead, buildResult, notRequested, stepFromError, unavailable, validationFailure, type OperationResult, type StepResult, type Verification } from "../results.js";
 import { Validator, finiteNumber } from "../validate.js";
 import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
@@ -342,22 +343,31 @@ export async function configureOutput(ctx: ToolContext, raw: Record<string, unkn
     /** Writes whose immediate answer could not be read: the read-back decides whether they took. */
     const uncertain: Array<{ step: number; s: Extract<Step, { kind: "set" }>; index?: number }> = [];
     let sentUpTo = 0;
+    // The first write is refused at once while someone owns the input (nothing has changed yet). After it, a [busy]
+    // refusal must not leave an entry or a protocol switched off: the step waits, and is sent only into the
+    // configuration it was refused in (entries are addressed by number).
+    const configuration = async () => {
+      const s = await readState(ctx.bridge, t, grantUniverses);
+      return { protocol: protocol ? s.protocols[protocol] : null, requests: grantUniverses.map((n) => s.universes.find((u) => u.no === n)?.request ?? null) };
+    };
+    const write = (opName: string, args: Record<string, unknown>) =>
+      steps.some((x) => x.kind !== "read" && x.status === "succeeded") ? requestWhenFree(ctx.bridge, opName, args, t, configuration) : ctx.bridge.request(opName, args, t);
     for (const s of plan) {
       if (stopped) break;
       sentUpTo++;
       try {
         if (s.kind === "add") {
-          const r = (await ctx.bridge.request("dmx.addEntry", { protocol, exclusive: true }, t)) as { index?: number };
+          const r = (await write("dmx.addEntry", { protocol, exclusive: true })) as { index?: number };
           if (typeof r.index !== "number") throw new Error("the console did not report the new entry's number");
           addIndex[s.add] = r.index;
           steps.push({ name: `${protocol} add entry ${r.index}`, status: "succeeded", op: "dmx.addEntry", detail: r });
         } else if (s.kind === "remove") {
-          const r = await ctx.bridge.request("dmx.removeEntry", { protocol, index: s.index, exclusive: true }, t);
+          const r = await write("dmx.removeEntry", { protocol, index: s.index, exclusive: true });
           steps.push({ name: s.name, status: "succeeded", op: "dmx.removeEntry", detail: r });
         } else {
           const index = s.add !== undefined ? addIndex[s.add] : s.index;
           const name = s.add !== undefined ? s.name.replace(/entry new \d+/, `entry ${index}`) : s.name;
-          const r = (await ctx.bridge.request("dmx.set", { target: s.target, protocol: s.protocol, index, universe: s.universe, property: s.property, value: s.value, exclusive: true }, t)) as { value?: unknown };
+          const r = (await write("dmx.set", { target: s.target, protocol: s.protocol, index, universe: s.universe, property: s.property, value: s.value, exclusive: true })) as { value?: unknown };
           const got = r?.value === undefined || r?.value === null ? undefined : String(r.value);
           if (got === undefined) {
             // The write may have taken: uncertain, not failed. Nothing after it is sent; the read-back decides.
