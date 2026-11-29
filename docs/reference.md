@@ -631,12 +631,15 @@ every other input (`[busy]`, reason `sequence`), and a key held by another sessi
 else (`[busy]`, reason `hold`). Exclusive long-press and route-change refusals keep their precedence.
 
 **Admission across connections.** While the module reports itself busy (an open interaction, a running sequence, a
-held key or an unresolved release record, of any connection), the bridge refuses `cmd`, `set`, `setfader` and `lua` from **every** connection with
+held key or an unresolved release record, of any connection), the bridge refuses every show- and console-mutating op
+(`cmd`, `set`, `setfader`, `lua`, `undo.open`, non-preview `undo.undo`, the mutating `patch.*` ops, `bitmap.set`,
+`bitmap.imageName`, `dmx.set`/`addEntry`/`removeEntry`, `vars.set`/`delete`, `tags.protect`, `show.save`/`answer`/`load`,
+`dialog.press`, `recipe.editBegin`/`editEnd`, `osc.set`/`addLine`/`removeLine`, and `timecode.edit`) from **every** connection with
 `[busy]` (`detail.reason`, `owner`, `interaction`/`sequence`/`hold`, `remainingMs`) instead of running them into a
-changed context. `ping.input` reports `busy`, `interaction` and `sequence`. Reads, `input.status`,
-`input.sequence.status`, `stop` and the owner's `input.release`, `input.releaseAll`, `input.recover`, `input.end`
-and `input.close` are never guarded. An unresolved record (reason `unresolved`) keeps the bridge busy until a
-recover resolves it, because the key may still be down.
+changed context. `ping.input` reports `busy`, `interaction` and `sequence`. Reads, cleanup (`stop`, `undo.close`),
+disk-only file uploads (`patch.libraryAdd`), `input.status`, `input.sequence.status`, and the owner's `input.release`,
+`input.releaseAll`, `input.recover`, `input.end` and `input.close` are never guarded. An unresolved record (reason
+`unresolved`) keeps the bridge busy until a recover resolves it, because the key may still be down.
 
 `input.sequence {steps, interaction?, leaseMs?, label?}` validates every step before the first event and returns
 the sequence report (`id`, `state` `running`/`completed`/`failed`/`aborted`, `index`, `counts`, `events`,
@@ -754,7 +757,7 @@ current `generation`, `stale-binding` and `binding-required` with the current `b
 read-only (sessions with per-device order counters and gestures, counters, the bounded event log, unresolved releases,
 `busy`, `yourSession`); `control.recover {}` adopts the releases kept from a previous run and re-attempts every
 unresolved one. While a surface gesture is active (a touch or button down, motion within 500 ms, queued intents) the
-`[busy]` guard refuses `cmd`/`set`/`setfader`/`lua` for every connection with `detail.module = "control"`; motion is
+`[busy]` guard refuses every guarded mutating op (`cmd`, `set`, `setfader`, `lua`, `undo.open`, non-preview `undo.undo`, and the mutating `patch.*`/`bitmap.*`/`dmx.*`/`vars.*`/`tags.protect`/`show.*`/`dialog.press`/`recipe.*`/`osc.*`/`timecode.edit` ops) for every connection with `detail.module = "control"`; motion is
 refused `busy` while the hardkeys instance reports another owner. A disconnect, `control=off`, a lease expiry or a
 stop ends the connection's gestures through the backend and drops its queued motion. `[control-disabled]` while the
 operator has not enabled control; `[no-module]` without the module; `[bad-args]` for malformed arguments.

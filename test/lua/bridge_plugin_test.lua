@@ -1149,6 +1149,37 @@ do
     r = request(op, { exclusive = true }, nil, B)
     check(op .. " (SU-03) is refused as busy while the interaction is open", r.ok == false and r.code == "busy", r.error)
   end
+  -- Exhaustive admission classification check: every op in ops must be classified, GUARDED_OPS must
+  -- match the "mutation" class exactly, every mutation op must be refused [busy] while busy, and
+  -- cleanup (undo.close) / disk-only file-io (patch.libraryAdd) must not be refused [busy].
+  do
+    local VALID = { read = true, mutation = true, cleanup = true, ["file-io"] = true, conditional = true, input = true, control = true }
+    local unclassified, badClass, staleClass, missingGuard, extraGuard, unrefused = {}, {}, {}, {}, {}, {}
+    for name in pairs(state._ops) do
+      local cls = state._opClass[name]
+      if cls == nil then unclassified[#unclassified + 1] = name
+      elseif not VALID[cls] then badClass[#badClass + 1] = name .. "=" .. tostring(cls) end
+      if cls == "mutation" then
+        if not state._guardedOps[name] then missingGuard[#missingGuard + 1] = name end
+        local res = request(name, { exclusive = true }, nil, B)
+        if res.ok ~= false or res.code ~= "busy" then unrefused[#unrefused + 1] = name .. "(" .. tostring(res.code or res.error) .. ")" end
+      elseif state._guardedOps[name] then
+        extraGuard[#extraGuard + 1] = name .. "(" .. tostring(cls) .. ")"
+      end
+    end
+    for name in pairs(state._opClass) do if not state._ops[name] then staleClass[#staleClass + 1] = name end end
+    for name in pairs(state._guardedOps) do if not state._ops[name] then extraGuard[#extraGuard + 1] = name .. "(missing)" end end
+    table.sort(unclassified); table.sort(badClass); table.sort(staleClass); table.sort(missingGuard); table.sort(extraGuard); table.sort(unrefused)
+    check("every bridge op has a valid admission class", #unclassified == 0 and #badClass == 0 and #staleClass == 0,
+      "unclassified=" .. table.concat(unclassified, ",") .. " bad=" .. table.concat(badClass, ",") .. " stale=" .. table.concat(staleClass, ","))
+    check("GUARDED_OPS matches the mutation class exactly", #missingGuard == 0 and #extraGuard == 0,
+      "missing=" .. table.concat(missingGuard, ",") .. " extra=" .. table.concat(extraGuard, ","))
+    check("every mutation op is refused [busy] while an interaction is open", #unrefused == 0, table.concat(unrefused, ", "))
+    local rClose = request("undo.close", {}, nil, B)
+    check("undo.close (cleanup) is never refused [busy]", rClose.ok == true and rClose.result.closed == false, J(rClose))
+    local rUpload = request("patch.libraryAdd", {}, nil, B)
+    check("patch.libraryAdd (file-io) is not refused [busy]", rUpload.ok == false and rUpload.code ~= "busy", J(rUpload))
+  end
   r = request("ping", {}, nil, B)
   check("ping reports the busy owner", r.ok and r.result.input.busy.reason == "interaction" and r.result.input.interaction == IA, J(r.result.input))
   r = request("input.release", { key = "PLEASE" }, nil, B)

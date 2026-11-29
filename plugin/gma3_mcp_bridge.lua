@@ -2129,15 +2129,18 @@ local function inputSummary()
     retained = st and st.retained or 0,
     quarantined = st and st.quarantined or 0,
     bank = st and st.bank and { provisioned = st.bank.provisioned, id = st.bank.id, state = st.bank.state, codes = st.bank.codeCount, qualified = st.bank.qualifiedCount, problems = st.bank.problemCount } or (type(state.input.bank) == "table" and { provisioned = false, kept = state.input.bank.id } or nil),
-    note = "ownership records, not physical key state; see input.status. busy: cmd/set/setfader/lua and the mutating patch.* ops are refused for every connection while it is set",
+    note = "ownership records, not physical key state; see input.status. busy: mutating console and show ops are refused for every connection while it is set (reads, cleanup and file uploads stay available)",
   }
 end
 
--- Interaction admission across connections (KB-05): the mutating ops are refused while the hardkeys
--- instance reports itself busy (an open interaction, a running sequence or a held key, of any
--- connection). Returns the module's busy descriptor or nil. Reads and the input recovery ops are
--- never guarded; a bridge without the module (or with it disabled) is never busy.
+-- Interaction admission across connections (KB-05): every show/console-mutating op is refused while
+-- the hardkeys or control instance reports itself busy (an open interaction, a running sequence, a
+-- held key, an unresolved release, or an active surface gesture, of any connection). Returns the
+-- module's busy descriptor or nil. Reads, cleanup (undo.close, stop), disk-only file uploads
+-- (patch.libraryAdd) and the input/control recovery ops are never guarded; undo.undo checks
+-- inputBusy() inline when not previewing so preview: true stays readable.
 local GUARDED_OPS = { cmd = "a command", set = "a property change", setfader = "a fader change", lua = "arbitrary Lua",
+  ["undo.open"] = "an undo group",
   ["patch.enter"] = "a patch session", ["patch.add"] = "a patch change", ["patch.set"] = "a patch change", ["patch.remove"] = "a patch change", ["patch.commit"] = "a patch commit",
   ["patch.import"] = "a fixture-type import", ["patch.removeType"] = "a fixture-type removal", ["patch.stageEdit"] = "a stage change" }
 local function inputBusy()
@@ -6539,6 +6542,9 @@ end
     local list = fixturesArg(p, args, nil)
     return { type = { no = safeProp(to, "no"), name = tostring(to.name) }, retyped = emptyArray(retypeAll(list, to)) }
   end
+  GUARDED_OPS["patch.cellLayoutWrite"] = "a cell layout change"
+  GUARDED_OPS["patch.layoutCopy"] = "a patch change"
+  GUARDED_OPS["patch.retype"] = "a patch change"
 end)()
 
 -------------------------------------------------------------------------------
@@ -6689,6 +6695,9 @@ end)()
     col:Remove(i)
     return { removed = row, count = col:Count() }
   end
+  GUARDED_OPS["dmx.set"] = "a DMX configuration change"
+  GUARDED_OPS["dmx.addEntry"] = "a DMX configuration change"
+  GUARDED_OPS["dmx.removeEntry"] = "a DMX configuration change"
 end)()
 
 -- SU-15 (0.31.0): console variables, read by name (2.5.1 has no way to enumerate them: the Variables object has no
@@ -6760,6 +6769,8 @@ end)()
     end
     return { scope = args.scope, user = args.scope == "user" and user() or nil, before = before, after = read(h, name) }
   end
+  GUARDED_OPS["vars.set"] = "a console variable change"
+  GUARDED_OPS["vars.delete"] = "a console variable change"
 end)()
 
 -------------------------------------------------------------------------------
@@ -7196,6 +7207,8 @@ GUARDED_OPS["tags.protect"] = "a tag protection change"
     CmdIndirect(command)
     return { queued = true, command = command, from = currentShow(), now = os.time() }
   end
+  GUARDED_OPS["show.save"] = "a show save"
+  GUARDED_OPS["show.answer"] = "a save-show dialog answer"
   GUARDED_OPS["show.load"] = "a show load"
 end)()
 
@@ -7783,6 +7796,9 @@ end)()
     if b:Count() ~= n - 1 then raise("[remove-failed] OSC line " .. i .. " was not removed (" .. b:Count() .. " lines, expected " .. (n - 1) .. ")") end
     return { removed = row, count = b:Count() }
   end
+  GUARDED_OPS["osc.set"] = "an OSC configuration change"
+  GUARDED_OPS["osc.addLine"] = "an OSC configuration change"
+  GUARDED_OPS["osc.removeLine"] = "an OSC configuration change"
 end)()
 
 -------------------------------------------------------------------------------
@@ -8307,6 +8323,64 @@ local function handleLine(client, line)
 end
 
 state._handleLine = handleLine  -- exposed for local testing
+state._ops = ops
+state._guardedOps = GUARDED_OPS
+-- Exhaustive admission classification of every op (checked by test/lua/bridge_plugin_test.lua so a
+-- new mutating op cannot silently bypass GUARDED_OPS):
+--   mutation    -> MUST be in GUARDED_OPS (refused [busy] while input or control owns the console)
+--   conditional -> checks inputBusy() inline when mutating (undo.undo skips it for preview: true)
+--   read        -> read-only; never guarded
+--   cleanup     -> tears down/releases state (stop, undo.close); never guarded
+--   file-io     -> disk-only library/image upload (patch.libraryAdd); never touches show state
+--   input       -> hardkeys session/interaction/recovery ops (own admission in gma3_mcp_hardkeys)
+--   control     -> continuous-control ops (own admission in gma3_mcp_control)
+state._opClass = {
+  -- Core & inspection reads
+  ping = "read", modules = "read", api = "read",
+  object = "read", children = "read", objects = "read", dump = "read",
+  getfader = "read", executor = "read", executors = "read",
+  fixtureAttributes = "read", programmer = "read", fixtureOutput = "read", dmx = "read", cueContents = "read",
+  ["feedback.describe"] = "read", ["feedback.read"] = "read", ["feedback.context"] = "read", ["feedback.watch"] = "read", ["feedback.unwatch"] = "read",
+  ["undo.list"] = "read",
+  ["patch.state"] = "read", ["patch.types"] = "read", ["patch.list"] = "read", ["patch.check"] = "read",
+  ["patch.collections"] = "read", ["patch.fingerprint"] = "read", ["patch.stages"] = "read",
+  ["patch.library"] = "read", ["patch.libraryStat"] = "read", ["patch.typeInfo"] = "read", ["patch.typeStructure"] = "read",
+  ["patch.importState"] = "read", ["patch.cellLayout"] = "read", ["patch.moveCheck"] = "read", ["patch.moveState"] = "read", ["patch.groupsOf"] = "read",
+  ["bitmap.list"] = "read", ["dmx.output"] = "read", ["vars.get"] = "read",
+  tags = "read", ["tags.of"] = "read", ["show.files"] = "read", ["dialog.read"] = "read",
+  ["recipe.editState"] = "read", ["osc.read"] = "read",
+  ["group.read"] = "read", ["selection.grid"] = "read", ["preset.read"] = "read", ["preset.context"] = "read", ["timecode.read"] = "read",
+  -- Cleanup & disk-only file I/O (intentionally unguarded)
+  stop = "cleanup", ["undo.close"] = "cleanup",
+  ["patch.libraryAdd"] = "file-io",
+  -- Conditional guard (inline inputBusy() when not previewing)
+  ["undo.undo"] = "conditional",
+  -- Input & continuous-control modules (own admission)
+  ["input.open"] = "input", ["input.renew"] = "input", ["input.close"] = "input",
+  ["input.begin"] = "input", ["input.extend"] = "input", ["input.end"] = "input",
+  ["input.sequence"] = "input", ["input.sequence.status"] = "input", ["input.sequence.abort"] = "input",
+  ["input.press"] = "input", ["input.tap"] = "input", ["input.combo"] = "input",
+  ["input.release"] = "input", ["input.releaseAll"] = "input", ["input.recover"] = "input",
+  ["input.routing"] = "input", ["input.route"] = "input", ["input.status"] = "input", ["input.fake"] = "input",
+  ["control.bind"] = "control", ["control.open"] = "control", ["control.renew"] = "control",
+  ["control.close"] = "control", ["control.submit"] = "control", ["control.status"] = "control", ["control.recover"] = "control",
+  -- Guarded mutations (must match GUARDED_OPS exactly)
+  cmd = "mutation", set = "mutation", setfader = "mutation", lua = "mutation",
+  ["undo.open"] = "mutation",
+  ["patch.enter"] = "mutation", ["patch.add"] = "mutation", ["patch.set"] = "mutation", ["patch.remove"] = "mutation", ["patch.commit"] = "mutation",
+  ["patch.import"] = "mutation", ["patch.removeType"] = "mutation", ["patch.stageEdit"] = "mutation",
+  ["patch.cellLayoutWrite"] = "mutation", ["patch.layoutCopy"] = "mutation", ["patch.retype"] = "mutation",
+  ["patch.moveStep"] = "mutation", ["patch.moveAnswer"] = "mutation",
+  ["bitmap.set"] = "mutation", ["bitmap.imageName"] = "mutation",
+  ["dmx.set"] = "mutation", ["dmx.addEntry"] = "mutation", ["dmx.removeEntry"] = "mutation",
+  ["vars.set"] = "mutation", ["vars.delete"] = "mutation",
+  ["tags.protect"] = "mutation",
+  ["show.save"] = "mutation", ["show.answer"] = "mutation", ["show.load"] = "mutation",
+  ["dialog.press"] = "mutation",
+  ["recipe.editBegin"] = "mutation", ["recipe.editEnd"] = "mutation",
+  ["osc.set"] = "mutation", ["osc.addLine"] = "mutation", ["osc.removeLine"] = "mutation",
+  ["timecode.edit"] = "mutation",
+}
 
 -- Closing a connection ends its input session: every key it still holds gets a release attempt and
 -- the outcome is logged. A failed or unconfirmed release stays as an unresolved record.

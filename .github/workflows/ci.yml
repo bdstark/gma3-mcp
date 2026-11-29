@@ -27,6 +27,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y lua5.4
       - run: npm ci
       - run: npm run build
-      - run: npm test
-      - name: Lua harness ran (not skipped)
-        run: lua5.4 test/lua/bridge_plugin_test.lua | tail -2
+      - name: Run TypeScript and Lua test suites (fail if Lua is missing)
+        env:
+          GMA3_REQUIRE_LUA: "1"
+        run: npm test

@@ -309,4 +309,5 @@ check("abort removes the part file", r.ok and r.result.removed == true and r.res
 
 os.execute('rm -rf "' .. LIBDIR .. '"')
 print(string.format("%d passed, %d failed", passes, failures))
+print(failures == 0 and "ALL PASSED" or "FAILED")
 if failures > 0 then os.exit(1) end
