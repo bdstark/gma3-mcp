@@ -1,8 +1,8 @@
-/** requestWhenFree: only a `[busy]` refusal is sent again, bounded, and only into an unchanged configuration. */
+/** requestWhenFree: only a `[busy]` refusal is sent again, bounded, and only into the expected configuration. */
 import { test, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { BridgeError, BridgeUnreachableError } from "../src/bridge.ts";
-import { BUSY_RETRY, isBusyRefusal, requestWhenFree } from "../src/busy.ts";
+import { BUSY_RETRY, isBusyRefusal, requestWhenFree, sameRows } from "../src/busy.ts";
 
 const busy = () => new BridgeError("[busy] refused", "osc.set", false, "busy", { reason: "hold" });
 /** A bridge that answers with each outcome in turn, the last one for good. */
@@ -48,15 +48,27 @@ test("requestWhenFree: gives up after waitMs with the refusal, its code and deta
 });
 
 test("requestWhenFree: a configuration that changed or cannot be read during the wait stops it, nothing is sent again", async () => {
-  let lines = 1;
   const b = bridge(busy(), { value: "Yes" });
-  await assert.rejects(requestWhenFree(b as never, "osc.set", {}, undefined, async () => ({ lines: lines++ })), /changed elsewhere during the wait/);
+  await assert.rejects(requestWhenFree(b as never, "osc.set", {}, undefined, async () => false), /changed elsewhere/);
   assert.equal(b.sent.length, 1);
   const c = bridge(busy(), { value: "Yes" });
   await assert.rejects(requestWhenFree(c as never, "osc.set", {}, undefined, async () => { throw new Error("no answer"); }), /could not be read \(no answer\)/);
   assert.equal(c.sent.length, 1);
   // An admitted request needs no read at all.
   let reads = 0;
-  await requestWhenFree(bridge({ ok: true }) as never, "osc.set", {}, undefined, async () => reads++);
-  assert.equal(reads, 0);
+  await requestWhenFree(bridge({ ok: true }) as never, "osc.set", {}, undefined, async () => ++reads > 0);
+  assert.deepEqual(await requestWhenFree(bridge(busy(), { ok: true }) as never, "osc.set", {}, undefined, async () => ++reads > 0), { ok: true });
+  assert.equal(reads, 1, "read only right before the resend");
+});
+
+test("sameRows: count, order and every expected value; a property the caller did not write is not compared", () => {
+  const a = { Port: "8000", Send: "No" };
+  const b = { Port: "9000", Send: "No" };
+  assert.equal(sameRows([a, b], [{ ...a }, { ...b }]), true);
+  assert.equal(sameRows([a, b], [b, a]), false, "swapped rows");
+  assert.equal(sameRows([a], [{ ...a, Send: "Yes" }]), false, "one value");
+  assert.equal(sameRows([a], [a, b]), false, "a row more");
+  assert.equal(sameRows([a, b], [a]), false, "a row less");
+  assert.equal(sameRows([{ Port: "8000" }], [a]), true);
+  assert.equal(sameRows([a], [{ Port: "8000" }]), false, "an unreadable value is not the expected one");
 });

@@ -20,7 +20,7 @@
 import { z } from "zod";
 import type { Gma3Bridge } from "../bridge.js";
 import { BridgeError } from "../bridge.js";
-import { requestWhenFree } from "../busy.js";
+import { requestWhenFree, sameRows, type Row } from "../busy.js";
 import { asRead, buildResult, notRequested, stepFromError, unavailable, validationFailure, type OperationResult, type StepResult, type Verification } from "../results.js";
 import { Validator, finiteNumber } from "../validate.js";
 import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
@@ -345,10 +345,20 @@ export async function configureOutput(ctx: ToolContext, raw: Record<string, unkn
     let sentUpTo = 0;
     // The first write is refused at once while someone owns the input (nothing has changed yet). After it, a [busy]
     // refusal must not leave an entry or a protocol switched off: the step waits, and is sent only into the
-    // configuration it was refused in (entries are addressed by number).
+    // configuration this call knows, the one it read with its own writes applied (entries are addressed by number).
+    const entryRow = (e: Entry): Row => {
+      const m = mappingOf(e);
+      return { Enabled: yesNo(m.enabled), ...Object.fromEntries(MAP_PROPS.map((p) => [p.property(protocol as Protocol), String(m[p.key])])) };
+    };
+    const switchRow = (s: OutputState): Row => ({
+      ...(protocol ? { Out: yesNo(s.protocols[protocol].out === true) } : {}),
+      ...Object.fromEntries(grantUniverses.map((n) => [`universe ${n}`, String(s.universes.find((u) => u.no === n)?.request)])),
+    });
+    const expectedSwitches = switchRow(before);
+    const expectedEntries = ps ? ps.entries.map(entryRow) : [];
     const configuration = async () => {
       const s = await readState(ctx.bridge, t, grantUniverses);
-      return { protocol: protocol ? s.protocols[protocol] : null, requests: grantUniverses.map((n) => s.universes.find((u) => u.no === n)?.request ?? null) };
+      return sameRows([expectedSwitches], [switchRow(s)]) && (!protocol || sameRows(expectedEntries, s.protocols[protocol].entries.map(entryRow)));
     };
     const write = (opName: string, args: Record<string, unknown>) =>
       steps.some((x) => x.kind !== "read" && x.status === "succeeded") ? requestWhenFree(ctx.bridge, opName, args, t, configuration) : ctx.bridge.request(opName, args, t);
@@ -357,12 +367,14 @@ export async function configureOutput(ctx: ToolContext, raw: Record<string, unkn
       sentUpTo++;
       try {
         if (s.kind === "add") {
-          const r = (await write("dmx.addEntry", { protocol, exclusive: true })) as { index?: number };
+          const r = (await write("dmx.addEntry", { protocol, exclusive: true })) as { index?: number; entry?: Entry };
           if (typeof r.index !== "number") throw new Error("the console did not report the new entry's number");
           addIndex[s.add] = r.index;
+          expectedEntries.push(r.entry ? entryRow(r.entry) : {});
           steps.push({ name: `${protocol} add entry ${r.index}`, status: "succeeded", op: "dmx.addEntry", detail: r });
         } else if (s.kind === "remove") {
           const r = await write("dmx.removeEntry", { protocol, index: s.index, exclusive: true });
+          expectedEntries.splice(s.index - 1, 1);
           steps.push({ name: s.name, status: "succeeded", op: "dmx.removeEntry", detail: r });
         } else {
           const index = s.add !== undefined ? addIndex[s.add] : s.index;
@@ -381,6 +393,9 @@ export async function configureOutput(ctx: ToolContext, raw: Record<string, unkn
             stopped = name;
             continue;
           }
+          if (s.target === "protocol") expectedSwitches.Out = s.value;
+          else if (s.target === "universe") expectedSwitches[`universe ${s.universe}`] = s.value;
+          else expectedEntries[(index as number) - 1][s.property] = s.value;
           steps.push({ name, status: "succeeded", op: "dmx.set", detail: r });
           if (s.property === "Enabled" && s.value === "No" && s.target === "entry") disabledForRemap.add(name.replace(/ Enabled$/, ""));
           if (s.property === "Enabled" && s.value === "Yes") disabledForRemap.delete(name.replace(/ Enabled$/, ""));

@@ -424,12 +424,71 @@ test("busy: entries changed during the wait, or an owner that does not finish: t
         refuseBusy(h.fake, "dmx.set", changed ? 1 : Infinity, enable, (n) => void (changed && n === 1 && insert()));
         const { result } = await cfg(h, remap);
         assert.equal(result.outcome, "partial", JSON.stringify(result.steps));
-        assert.match(JSON.stringify(result.steps), changed ? /changed elsewhere during the wait/ : /refused for/);
+        assert.match(JSON.stringify(result.steps), changed ? /changed elsewhere/ : /refused for/);
         assert.ok(result.warnings.some((x: string) => /was disabled for the change and stays disabled/.test(x)), JSON.stringify(result.warnings));
         assert.ok(list.every((e) => !e.enabled), "no entry was enabled by number");
       });
     } finally {
       await h.close();
     }
+  }
+});
+
+test("busy (Codex review of #167): an entry inserted before the first read after the refusal is never enabled", async () => {
+  for (const when of ["at the refusal", "before it"]) {
+    const { h, w } = await setup();
+    try {
+      const list = w.protocols.artnet.entries;
+      list[0].enabled = true;
+      const insert = () => {
+        list.unshift({ index: 1, enabled: false, mode: "Auto", localUniverse: 9, amount: 1, universe: 77 });
+        list.forEach((e, i) => (e.index = i + 1));
+      };
+      if (when === "before it") {
+        const real = h.fake.handlerFor("dmx.set")!;
+        h.fake.on("dmx.set", (args, req) => {
+          const r = real(args, req);
+          if (args.property === "Art-NetAbsolute") insert();
+          return r;
+        });
+      }
+      refuseBusy(h.fake, "dmx.set", 1, enable, () => when === "at the refusal" && insert());
+      const { result } = await cfg(h, remap);
+      assert.equal(result.outcome, "partial", when);
+      assert.match(JSON.stringify(result.steps), /changed elsewhere/, when);
+      assert.ok(list.every((e) => !e.enabled), `${when}: neither entry was enabled`);
+    } finally {
+      await h.close();
+    }
+  }
+});
+
+test("busy: the known configuration follows this call's own adds, edits, removals, requests and the switch", async () => {
+  const { h, w } = await setup();
+  try {
+    const list = w.protocols.sacn.entries;
+    list.push({ index: 2, enabled: true, mode: "Output Multicast", localUniverse: 2, amount: 1, universe: 2, priority: 100 });
+    let first = true;
+    const refused = new Set<string>();
+    // Every write after the first is refused once.
+    for (const name of ["dmx.set", "dmx.addEntry", "dmx.removeEntry"]) {
+      const real = h.fake.handlerFor(name)!;
+      h.fake.on(name, (args, req) => {
+        const key = name + JSON.stringify(args);
+        if (first || refused.has(key)) {
+          first = false;
+          return real(args, req);
+        }
+        refused.add(key);
+        throw new BridgeReplyError("[busy] refused", "busy");
+      });
+    }
+    const { result } = await cfg(h, { protocol: "sacn", output: true, entries: [{ entry: 2, universe: 7 }, { add: true, universe: 9, local_universe: 3, enabled: true }, { entry: 1, remove: true }], grant_request: { universes: [2], value: "on" }, network: true, exclusive: true });
+    assert.equal(result.outcome, "succeeded", JSON.stringify(result, null, 1));
+    assert.ok(refused.size >= 8, String(refused.size));
+    assert.deepEqual(list.map((e) => `${e.universe}${e.enabled}`), ["7true", "9true"]);
+    assert.equal(w.protocols.sacn.out, true);
+  } finally {
+    await h.close();
   }
 });

@@ -23,7 +23,7 @@
  */
 import { z } from "zod";
 import type { Gma3Bridge } from "../bridge.js";
-import { requestWhenFree } from "../busy.js";
+import { requestWhenFree, sameRows, type Row } from "../busy.js";
 import { OscSender } from "../osc.js";
 import { asRead, buildResult, notRequested, stepFromError, unavailable, validationFailure, type OperationResult, type StepResult, type Verification } from "../results.js";
 import { Validator, finiteNumber } from "../validate.js";
@@ -349,10 +349,14 @@ export async function configureOsc(ctx: ToolContext, raw: Record<string, unknown
     let count = before.lines.length;
     // The first write is refused at once while someone owns the input (nothing has changed yet). After it, a [busy]
     // refusal must not leave input off or a line half written: the step waits, and is sent only into the configuration
-    // it was refused in (lines are addressed by number).
+    // this call knows, the one it read with its own writes applied (lines are addressed by number).
+    const baseRow = (s: OscState): Row => ({ EnableInput: display("bool", s.enableInput), EnableOutput: display("bool", s.enableOutput), PreferredIP: String(s.preferredIp) });
+    const lineRow = (l: OscLine): Row => Object.fromEntries(LINE_PROPS.map((p) => [p.property, display(p.kind, l[p.state])]));
+    const expectedBase = baseRow(before);
+    const expectedLines = before.lines.map(lineRow);
     const configuration = async () => {
-      const { enableInput: i, enableOutput: o, preferredIp: p, lines } = await readOsc(ctx.bridge, t);
-      return { i, o, p, lines };
+      const s = await readOsc(ctx.bridge, t);
+      return sameRows([expectedBase], [baseRow(s)]) && sameRows(expectedLines, s.lines.map(lineRow));
     };
     const write = (opName: string, args: Record<string, unknown>) =>
       steps.some((x) => x.kind !== "read" && x.status === "succeeded") ? requestWhenFree(ctx.bridge, opName, args, t, configuration) : ctx.bridge.request(opName, args, t);
@@ -365,7 +369,7 @@ export async function configureOsc(ctx: ToolContext, raw: Record<string, unknown
           continue;
         }
         if (s.kind === "add") {
-          const r = (await write("osc.addLine", { exclusive: true })) as { index?: number };
+          const r = (await write("osc.addLine", { exclusive: true })) as { index?: number; line?: OscLine };
           if (r?.index !== count + 1) {
             steps.push({ name: s.name, status: typeof r?.index === "number" ? "failed" : "unknown", op: "osc.addLine", error: `the console reported line ${String(r?.index)} (expected ${count + 1})`, detail: r });
             stopped = s.name;
@@ -373,6 +377,7 @@ export async function configureOsc(ctx: ToolContext, raw: Record<string, unknown
           }
           count++;
           addIndex[s.add] = r.index;
+          expectedLines.push(r.line ? lineRow(r.line) : {});
           steps.push({ name: `add line ${r.index}`, status: "succeeded", op: "osc.addLine", detail: r });
         } else if (s.kind === "remove") {
           const r = (await write("osc.removeLine", { index: s.index, exclusive: true })) as { count?: unknown };
@@ -382,6 +387,7 @@ export async function configureOsc(ctx: ToolContext, raw: Record<string, unknown
             continue;
           }
           count--;
+          expectedLines.splice(s.index - 1, 1);
           steps.push({ name: s.name, status: "succeeded", op: "osc.removeLine", detail: r });
         } else {
           const index = s.add !== undefined ? addIndex[s.add] : s.index;
@@ -393,6 +399,7 @@ export async function configureOsc(ctx: ToolContext, raw: Record<string, unknown
             stopped = name;
             continue;
           }
+          (s.target === "base" ? expectedBase : expectedLines[(index as number) - 1])[s.property] = s.value;
           steps.push({ name, status: "succeeded", op: "osc.set", detail: r });
         }
       } catch (err) {

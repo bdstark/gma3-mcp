@@ -13,7 +13,7 @@ import { configureOsc, explainOsc, registerOscTools, testOscInput, type OscState
 import { MutationLock } from "../src/mutations.ts";
 import type { ToolContext } from "../src/tools/context.ts";
 import { startHarness, type Harness } from "./helpers/tool-harness.ts";
-import { SILENT } from "./helpers/fake-bridge.ts";
+import { BridgeReplyError, SILENT } from "./helpers/fake-bridge.ts";
 import { refuseBusy } from "./helpers/busy.ts";
 import { BUSY_RETRY } from "../src/busy.ts";
 
@@ -466,7 +466,7 @@ test("busy: lines changed during the wait: the enable is not sent, and input off
   refuseBusy(h.fake, "osc.set", 1, inputOn, () => setTimeout(() => osc.lines.push(osc.line({ ReceiveCommand: "Yes", Port: "9999" })), 30));
   const r = await configureOsc(ctx, { lines: [{ line: 1, port: 8013 }], exclusive: true, network: true });
   assert.equal(r.outcome, "partial");
-  assert.match(JSON.stringify(r.steps), /changed elsewhere during the wait/);
+  assert.match(JSON.stringify(r.steps), /changed elsewhere/);
   assert.equal(osc.base.EnableInput, "No", "somebody's new command line is not opened by this call");
   assert.ok((r.warnings ?? []).some((w) => /reads off now.*enable_input: true/.test(w)), JSON.stringify(r.warnings));
 });
@@ -492,4 +492,49 @@ test("busy: the loopback test's marker is deleted once the owner finishes; other
     const left = await testOscInput(ctx, {}, fakeSend);
     assert.match(String(left.steps.find((s) => s.name === "delete_marker")!.error), /still there after the delete \(\[busy\].*refused for/);
   });
+});
+
+test("busy (Codex review of #167): a line changed before the first read after the refusal is no configuration to write into", async () => {
+  // At the moment of the refusal, and between the last successful write and the refused one: both are too early for
+  // a comparison that starts at the refusal.
+  for (const when of ["at the refusal", "before it"]) {
+    osc = new FakeOsc();
+    osc.install(h);
+    const change = () => void osc.lines.unshift(osc.line({ Name: "Theirs", ReceiveCommand: "Yes", Port: "9999" }));
+    if (when === "before it") {
+      const real = h.fake.handlerFor("osc.set")!;
+      h.fake.on("osc.set", (args, req) => {
+        const r = real(args, req);
+        if (args.property === "EnableInput" && args.value === "No") change();
+        return r;
+      });
+    }
+    refuseBusy(h.fake, "osc.set", 1, inputOn, () => when === "at the refusal" && change());
+    const r = await configureOsc(ctx, { lines: [{ line: 1, port: 8013 }], exclusive: true, network: true });
+    assert.equal(r.outcome, "partial", when);
+    assert.match(JSON.stringify(r.steps), /changed elsewhere/, when);
+    assert.equal(osc.base.EnableInput, "No", when);
+  }
+});
+
+test("busy: the known configuration follows this call's own adds, edits and removals", async () => {
+  osc.lines.push(osc.line({ Name: "Old", Port: "8100" }));
+  let last = "";
+  // Every write after the first is refused once.
+  for (const name of ["osc.set", "osc.addLine", "osc.removeLine"]) {
+    const real = h.fake.handlerFor(name)!;
+    h.fake.on(name, (args, req) => {
+      const key = name + JSON.stringify(args);
+      if (last === "" || last === key) {
+        last = last === "" ? "first" : "first-done";
+        return real(args, req);
+      }
+      last = key;
+      throw new BridgeReplyError("[busy] refused", "busy");
+    });
+  }
+  const r = await configureOsc(ctx, { lines: [{ line: 1, port: 8013 }, { add: true, port: 8020, prefix: "x", receive_command: true }, { line: 2, remove: true }], enable_output: true, exclusive: true, network: true });
+  assert.equal(r.outcome, "succeeded", JSON.stringify(r.steps));
+  assert.deepEqual(osc.lines.map((l) => `${l.Port}${l.Prefix}${l.ReceiveCommand}`), ["8013Yes", "8020xYes"]);
+  assert.equal(osc.base.EnableInput, "Yes");
 });

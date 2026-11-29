@@ -19,16 +19,17 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /**
  * Send a request; while the bridge refuses it with `[busy]`, send it again for at most BUSY_RETRY.waitMs. Any other
- * answer, an error included, is the result. `snapshot` (a read, which the guard never refuses) is for requests that
- * address something by position: it is read at the first refusal and must be the same right before each resend, so a
- * write never lands in a configuration that someone changed during the wait.
+ * answer, an error included, is the result. `asExpected` (a read, which the guard never refuses) is for requests that
+ * address something by position: it must hold right before each resend, so a write never lands in a configuration that
+ * someone changed. It compares with what the call knows (the state it read first, with its own writes), not with a
+ * read made after the refusal: by then the change may already be in it (Codex review of #167).
  */
 export async function requestWhenFree(
   bridge: Pick<Gma3Bridge, "request">,
   op: string,
   args: Record<string, unknown>,
   timeoutMs?: number,
-  snapshot?: () => Promise<unknown>,
+  asExpected?: () => Promise<boolean>,
 ): Promise<unknown> {
   try {
     return await bridge.request(op, args, timeoutMs);
@@ -37,17 +38,16 @@ export async function requestWhenFree(
     let refusal = err as BridgeError;
     const started = Date.now();
     const giveUp = (why: string) => new BridgeError(`${refusal.message} (${why})`, op, false, refusal.code, refusal.detail);
-    const read = async (): Promise<string> => {
+    const check = async (): Promise<boolean> => {
       try {
-        return JSON.stringify(await snapshot!());
+        return asExpected ? await asExpected() : true;
       } catch (e) {
         throw giveUp(`not sent again: the configuration could not be read (${e instanceof Error ? e.message : String(e)})`);
       }
     };
-    const seen = snapshot ? await read() : undefined;
     while (Date.now() - started < BUSY_RETRY.waitMs) {
       await sleep(BUSY_RETRY.pollMs);
-      if (snapshot && (await read()) !== seen) throw giveUp("not sent again: the configuration was changed elsewhere during the wait");
+      if (!(await check())) throw giveUp("not sent again: the configuration was changed elsewhere");
       try {
         return await bridge.request(op, args, timeoutMs);
       } catch (e) {
@@ -58,3 +58,9 @@ export async function requestWhenFree(
     throw giveUp(`refused for ${Math.round((Date.now() - started) / 100) / 10} s`);
   }
 }
+
+/** One addressed row (an OSC line, a DMX entry) or a switch: property to its value as the console displays it. */
+export type Row = Record<string, string>;
+/** The same rows in the same places. Only the properties `expected` holds count (a new row's are those written). */
+export const sameRows = (expected: Row[], actual: Row[]): boolean =>
+  expected.length === actual.length && expected.every((row, i) => Object.entries(row).every(([k, v]) => actual[i][k] === v));
