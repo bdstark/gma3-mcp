@@ -7,6 +7,7 @@ import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { registerTempoSyncTools, resyncPlayback, sequenceList, statusView, planConfig, PLUGIN_NAME } from "../src/tools/temposync.ts";
 import { startHarness, type Harness } from "./helpers/tool-harness.ts";
+import { refuseBusy } from "./helpers/busy.ts";
 import { SILENT } from "./helpers/fake-bridge.ts";
 
 class Console {
@@ -313,4 +314,17 @@ test("review 1: the plugin pool is read page by page; an incomplete read is not 
   const part = await h.callJson("gma3_tempo_sync_status", {});
   assert.equal(part.result.installed, null);
   assert.match(part.result.installedNote, /lists 300 entries but only 200 could be read/);
+});
+
+test("busy: once a variable was written the rest wait for the input owner; a first write refused changes nothing", async () => {
+  const later = refuseBusy(h.fake, "vars.set", 2, (a) => a.name !== "BeatSync.Master");
+  const r = await h.callJson("gma3_configure_tempo_sync", { master: 12, quantum: 8 });
+  assert.equal(r.result.verification.status, "matched", r.text);
+  assert.equal(later.length, 2);
+  assert.equal(con.vars.get("BeatSync.Quantum"), "8");
+  const first = refuseBusy(h.fake, "vars.set", Infinity);
+  const no = await h.callJson("gma3_configure_tempo_sync", { master: 13, quantum: 5 });
+  assert.equal(no.isError, true);
+  assert.equal(first.length, 1);
+  assert.deepEqual([con.vars.get("BeatSync.Master"), con.vars.get("BeatSync.Quantum")], ["12", "8"]);
 });

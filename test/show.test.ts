@@ -25,6 +25,8 @@ const namedIn = (title: string, text: string): string | null => {
   return text.slice(a + 1, b);
 };
 import { startHarness, type Harness } from "./helpers/tool-harness.ts";
+import { refuseBusy } from "./helpers/busy.ts";
+import { BUSY_RETRY } from "../src/busy.ts";
 import { SILENT } from "./helpers/fake-bridge.ts";
 
 type File = { size: number; time: number };
@@ -427,4 +429,81 @@ test("after-save hook: only a matched save starts it, with the console's spellin
     process.env.GMA3_AFTER_SAVE_HOOK = "";
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+/** Run with a short busy wait: the give-up path. */
+async function shortWait(ms: number, fn: () => Promise<void>) {
+  const was = { ...BUSY_RETRY };
+  Object.assign(BUSY_RETRY, { waitMs: ms, pollMs: 20 });
+  try {
+    await fn();
+  } finally {
+    Object.assign(BUSY_RETRY, was);
+  }
+}
+
+test("busy: the save dialog is answered once the input owner finishes", async () => {
+  const refused = refuseBusy(h.fake, "show.answer", 2);
+  const r = await h.callJson("gma3_save_show", { name: "Show B", exclusive: true });
+  assert.equal(r.isError, false, r.text);
+  assert.equal(r.result.outcome, "succeeded");
+  assert.equal(r.result.verification.status, "matched");
+  assert.equal(refused.length, 2);
+  assert.equal(con.current, "Show B");
+  assert.deepEqual(con.saves, ['SaveShow "Show B"'], "SaveShow itself is queued once");
+});
+
+test("busy: a wait longer than timeout_ms still answers the dialog and leaves time for the write", async () => {
+  let n = 0;
+  const free = Date.now() + 2300;
+  refuseBusy(h.fake, "show.answer", Infinity, () => Date.now() < free, () => n++);
+  const r = await h.callJson("gma3_save_show", { name: "Show B", exclusive: true, timeout_ms: 2000 });
+  assert.equal(r.result.verification.status, "matched", r.text);
+  assert.ok(n > 2);
+});
+
+test("busy: an owner that does not finish: the open dialog is reported, never 'did not appear'", async () => {
+  await shortWait(300, async () => {
+    refuseBusy(h.fake, "show.answer", Infinity);
+    const r = await h.callJson("gma3_save_show", { name: "Show B", exclusive: true, timeout_ms: 2000 });
+    assert.notEqual(r.result.outcome, "succeeded");
+    assert.match(r.text, /is open and was not answered.*\[busy\].*answer it at the console/);
+    assert.doesNotMatch(r.text, /did not appear/);
+    assert.equal(con.current, "Show A");
+  });
+});
+
+test("busy: the operator answers while this call is refused: OK is a saved show, Cancel is reported", async () => {
+  refuseBusy(h.fake, "show.answer", Infinity, undefined, (n) => {
+    if (n !== 2) return;
+    const target = con.modal!.target;
+    con.modal = null;
+    con.write(target);
+  });
+  const ok = await h.callJson("gma3_save_show", { name: "Show B", exclusive: true });
+  assert.equal(ok.result.outcome, "succeeded", ok.text);
+  assert.equal(ok.result.verification.status, "matched");
+  const confirm = ok.result.steps.find((s: { name: string }) => s.name === "confirm");
+  assert.equal(confirm.status, "skipped");
+  assert.match(confirm.error, /confirmed at the console/);
+
+  await shortWait(300, async () => {
+    refuseBusy(h.fake, "show.answer", Infinity, undefined, () => void (con.modal = null));
+    const no = await h.callJson("gma3_save_show", { name: "Show C", exclusive: true, timeout_ms: 2000 });
+    assert.notEqual(no.result.outcome, "succeeded");
+    assert.match(no.text, /was not answered by this call.*is closed now/);
+    assert.equal(con.current, "Show B");
+  });
+});
+
+test("an answer refused for another reason is sent once and reported as such, not as 'did not appear'", async () => {
+  let n = 0;
+  h.fake.on("show.answer", () => {
+    n++;
+    throw new Error("[wrong-target] another show");
+  });
+  const r = await h.callJson("gma3_save_show", { name: "Show B", exclusive: true });
+  assert.equal(n, 1);
+  assert.match(r.text, /is open and was not answered.*wrong-target/);
+  assert.doesNotMatch(r.text, /did not appear/);
 });

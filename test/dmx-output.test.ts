@@ -4,6 +4,8 @@ import { registerDmxOutputTools, explainUniverse } from "../src/tools/dmxoutput.
 import { registerInspectionTools } from "../src/tools/inspection.ts";
 import { startHarness, type Harness } from "./helpers/tool-harness.ts";
 import { BridgeReplyError } from "./helpers/fake-bridge.ts";
+import { refuseBusy } from "./helpers/busy.ts";
+import { BUSY_RETRY } from "../src/busy.ts";
 
 /**
  * SU-09: gma3_dmx_output, gma3_configure_dmx_output and the explanations in gma3_fixture_output / gma3_dmx against a
@@ -361,6 +363,131 @@ test("configure: an unreadable answer is uncertain, stops the rest, and the read
     assert.equal(out2.status, "failed");
     assert.match(out2.error, /was not applied: it reads No/);
     assert.equal(r.result.outcome, "failed");
+  } finally {
+    await h.close();
+  }
+});
+
+/** Run with a short busy wait: the give-up path. */
+async function shortWait(ms: number, fn: () => Promise<void>) {
+  const was = { ...BUSY_RETRY };
+  Object.assign(BUSY_RETRY, { waitMs: ms, pollMs: 20 });
+  try {
+    await fn();
+  } finally {
+    Object.assign(BUSY_RETRY, was);
+  }
+}
+
+const enable = (a: Record<string, unknown>) => a.property === "Enabled" && a.value === "Yes";
+const remap = { protocol: "artnet", entries: [{ entry: 1, universe: 5 }], network: true, exclusive: true };
+
+test("busy: a remapped entry whose enable is refused [busy] waits, and sends again", async () => {
+  const { h, w } = await setup();
+  try {
+    w.protocols.artnet.entries[0].enabled = true;
+    const refused = refuseBusy(h.fake, "dmx.set", 3, enable);
+    const { result } = await cfg(h, remap);
+    assert.equal(result.outcome, "succeeded", JSON.stringify(result.steps));
+    assert.equal(refused.length, 3);
+    assert.deepEqual([w.protocols.artnet.entries[0].enabled, w.protocols.artnet.entries[0].universe], [true, 5]);
+  } finally {
+    await h.close();
+  }
+});
+
+test("busy: a mapping write in between waits too; a first write refused changes nothing and does not wait", async () => {
+  const { h, w } = await setup();
+  try {
+    w.protocols.artnet.entries[0].enabled = true;
+    refuseBusy(h.fake, "dmx.set", 1, (a) => a.property === "Art-NetAbsolute");
+    assert.equal((await cfg(h, remap)).result.outcome, "succeeded");
+    assert.equal(w.protocols.artnet.entries[0].enabled, true);
+    const refused = refuseBusy(h.fake, "dmx.set", Infinity);
+    const { result } = await cfg(h, { ...remap, entries: [{ entry: 1, universe: 6 }] });
+    assert.equal(result.outcome, "failed");
+    assert.equal(refused.length, 1);
+    assert.deepEqual([w.protocols.artnet.entries[0].enabled, w.protocols.artnet.entries[0].universe], [true, 5]);
+  } finally {
+    await h.close();
+  }
+});
+
+test("busy: entries changed during the wait, or an owner that does not finish: the enable is not sent and the entry is reported disabled", async () => {
+  for (const changed of [true, false]) {
+    const { h, w } = await setup();
+    try {
+      await shortWait(200, async () => {
+        w.protocols.artnet.entries[0].enabled = true;
+        const list = w.protocols.artnet.entries;
+        const insert = () => setTimeout(() => (list.unshift({ ...list[0], universe: 77 }), list.forEach((e, i) => (e.index = i + 1))), 10);
+        refuseBusy(h.fake, "dmx.set", changed ? 1 : Infinity, enable, (n) => void (changed && n === 1 && insert()));
+        const { result } = await cfg(h, remap);
+        assert.equal(result.outcome, "partial", JSON.stringify(result.steps));
+        assert.match(JSON.stringify(result.steps), changed ? /changed elsewhere/ : /refused for/);
+        assert.ok(result.warnings.some((x: string) => /was disabled for the change and stays disabled/.test(x)), JSON.stringify(result.warnings));
+        assert.ok(list.every((e) => !e.enabled), "no entry was enabled by number");
+      });
+    } finally {
+      await h.close();
+    }
+  }
+});
+
+test("busy (Codex review of #167): an entry inserted before the first read after the refusal is never enabled", async () => {
+  for (const when of ["at the refusal", "before it"]) {
+    const { h, w } = await setup();
+    try {
+      const list = w.protocols.artnet.entries;
+      list[0].enabled = true;
+      const insert = () => {
+        list.unshift({ index: 1, enabled: false, mode: "Auto", localUniverse: 9, amount: 1, universe: 77 });
+        list.forEach((e, i) => (e.index = i + 1));
+      };
+      if (when === "before it") {
+        const real = h.fake.handlerFor("dmx.set")!;
+        h.fake.on("dmx.set", (args, req) => {
+          const r = real(args, req);
+          if (args.property === "Art-NetAbsolute") insert();
+          return r;
+        });
+      }
+      refuseBusy(h.fake, "dmx.set", 1, enable, () => when === "at the refusal" && insert());
+      const { result } = await cfg(h, remap);
+      assert.equal(result.outcome, "partial", when);
+      assert.match(JSON.stringify(result.steps), /changed elsewhere/, when);
+      assert.ok(list.every((e) => !e.enabled), `${when}: neither entry was enabled`);
+    } finally {
+      await h.close();
+    }
+  }
+});
+
+test("busy: the known configuration follows this call's own adds, edits, removals, requests and the switch", async () => {
+  const { h, w } = await setup();
+  try {
+    const list = w.protocols.sacn.entries;
+    list.push({ index: 2, enabled: true, mode: "Output Multicast", localUniverse: 2, amount: 1, universe: 2, priority: 100 });
+    let first = true;
+    const refused = new Set<string>();
+    // Every write after the first is refused once.
+    for (const name of ["dmx.set", "dmx.addEntry", "dmx.removeEntry"]) {
+      const real = h.fake.handlerFor(name)!;
+      h.fake.on(name, (args, req) => {
+        const key = name + JSON.stringify(args);
+        if (first || refused.has(key)) {
+          first = false;
+          return real(args, req);
+        }
+        refused.add(key);
+        throw new BridgeReplyError("[busy] refused", "busy");
+      });
+    }
+    const { result } = await cfg(h, { protocol: "sacn", output: true, entries: [{ entry: 2, universe: 7 }, { add: true, universe: 9, local_universe: 3, enabled: true }, { entry: 1, remove: true }], grant_request: { universes: [2], value: "on" }, network: true, exclusive: true });
+    assert.equal(result.outcome, "succeeded", JSON.stringify(result, null, 1));
+    assert.ok(refused.size >= 8, String(refused.size));
+    assert.deepEqual(list.map((e) => `${e.universe}${e.enabled}`), ["7true", "9true"]);
+    assert.equal(w.protocols.sacn.out, true);
   } finally {
     await h.close();
   }
