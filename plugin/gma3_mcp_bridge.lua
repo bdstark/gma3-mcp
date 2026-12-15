@@ -157,7 +157,7 @@ local my_handle     = select(4, ...)
 local socket = require("socket")
 local json   = require("json")
 
-local VERSION      = "0.59.0"
+local VERSION      = "0.60.0"
 local DEFAULT_PORT = 9800
 -- Execution policy defaults for the "lua" op (see header). Changed per start with the
 -- "luatime=<ms>" / "luasteps=<n>" tokens, or at runtime with "lua on|off".
@@ -5086,65 +5086,297 @@ do
     return nil, stem, nil, (ext or ""):lower()
   end
 
-  -- The FixtureType element's attributes of a grandMA3-format XML file and, with withModes, its DMX mode names.
-  -- Headers are cached by path, size and time, so a repeated search reads no file again. (The helpers are inner
-  -- functions: the main chunk is at Lua's local-variable limit.)
-  local function readXmlHeader(e, withModes)
-    -- The markup of an XML text: comments, CDATA and processing instructions removed, and the text cut at one left
-    -- open (the header read stops at 16 KB), so an element inside them is never taken for a real one (review of PR #84).
-    local function markupOnly(text)
-      -- In document order, so the delimiters inside a skipped section stay inert (a "<!--" inside CDATA is text).
-      local sections = { { "<!--", "-->" }, { "<![CDATA[", "]]>" }, { "<?", "?>" } }
-      local out, pos = {}, 1
-      while true do
-        local at, sec
-        for _, d in ipairs(sections) do
-          local found = text:find(d[1], pos, true)
-          if found and (not at or found < at) then at, sec = found, d end
-        end
-        if not at then out[#out + 1] = text:sub(pos); break end
-        out[#out + 1] = text:sub(pos, at - 1)
-        local close = text:find(sec[2], at + #sec[1], true)
-        if not close then break end
-        pos = close + #sec[2]
-      end
-      return table.concat(out)
-    end
-    -- The attributes of the start tag whose name ends at pos: either quote, a '>' inside a value is fine.
-    local function tagAttrs(text, pos)
-      local attrs = {}
-      while true do
-        local _, ePos, k, q = text:find("^%s*([%w_:%.%-]+)%s*=%s*([\"'])", pos)
-        if not ePos then break end
-        local close = text:find(q, ePos + 1, true)
-        if not close then break end
-        attrs[k] = decodeXml(text:sub(ePos + 1, close - 1))
-        pos = close + 1
-      end
-      return attrs
-    end
+  -- The FixtureType element's attributes of a grandMA3 .xml or GDTF description.xml and, with withModes, its DMX
+  -- mode names (#151, bridge 0.60.0). Headers are cached by path, size and time, so a repeated search reads no file
+  -- again. (All helpers are inner functions: the main chunk is at Lua's 200-local limit.)
+  local function readHeader(e, withModes)
+    if e.format ~= "xml" and e.format ~= "gdtf" then return nil end
     local key = e.path .. "|" .. tostring(e.size) .. "|" .. tostring(e.time)
     local cached = headerCache[key]
     if cached and (cached.modes or not withModes) then return cached.header, cached.why end
-    local f = io.open(e.path, "rb")
-    if not f then headerCache[key] = { why = "cannot be opened" }; return nil, "cannot be opened" end
-    local text = markupOnly(f:read(withModes and XML_READ_MAX or XML_HEADER_READ) or "")
-    f:close()
-    local _, ftEnd = text:find("<FixtureType[%s/>]")
-    if not ftEnd then headerCache[key] = { why = "no FixtureType element", modes = withModes or nil }; return nil, "no FixtureType element" end
-    local h = tagAttrs(text, ftEnd)
-    local header = { name = h.Name, manufacturer = h.Manufacturer, shortName = h.ShortName, description = h.Description }
-    if withModes then
-      local modes, pos = {}, 1
-      while true do
-        local _, mEnd = text:find("<DMXMode[%s/>]", pos)
-        if not mEnd then break end
-        local n = tagAttrs(text, mEnd).Name
-        if n then modes[#modes + 1] = n end
-        pos = mEnd + 1
+
+    local function parseFixtureXml(rawText, wantModes)
+      -- The markup of an XML text: comments, CDATA and processing instructions removed, and the text cut at one left
+      -- open (the header read stops at 16 KB), so an element inside them is never taken for a real one (review of PR #84).
+      local function markupOnly(text)
+        -- In document order, so the delimiters inside a skipped section stay inert (a "<!--" inside CDATA is text).
+        local sections = { { "<!--", "-->" }, { "<![CDATA[", "]]>" }, { "<?", "?>" } }
+        local out, pos = {}, 1
+        while true do
+          local at, sec
+          for _, d in ipairs(sections) do
+            local found = text:find(d[1], pos, true)
+            if found and (not at or found < at) then at, sec = found, d end
+          end
+          if not at then out[#out + 1] = text:sub(pos); break end
+          out[#out + 1] = text:sub(pos, at - 1)
+          local close = text:find(sec[2], at + #sec[1], true)
+          if not close then break end
+          pos = close + #sec[2]
+        end
+        return table.concat(out)
       end
-      header.modes = modes
+      -- The attributes of the start tag whose name ends at pos: either quote, a '>' inside a value is fine.
+      local function tagAttrs(text, pos)
+        local attrs = {}
+        while true do
+          local _, ePos, k, q = text:find("^%s*([%w_:%.%-]+)%s*=%s*([\"'])", pos)
+          if not ePos then break end
+          local close = text:find(q, ePos + 1, true)
+          if not close then break end
+          attrs[k] = decodeXml(text:sub(ePos + 1, close - 1))
+          pos = close + 1
+        end
+        return attrs
+      end
+      local text = markupOnly(rawText or "")
+      local _, ftEnd = text:find("<FixtureType[%s/>]")
+      if not ftEnd then return nil, "no FixtureType element" end
+      local h = tagAttrs(text, ftEnd)
+      local guid = h.FixtureTypeID or h.Guid
+      if guid == "" then guid = nil end
+      local header = { name = h.Name, manufacturer = h.Manufacturer, shortName = h.ShortName, description = h.Description, guid = guid }
+      if wantModes then
+        local modes, pos = {}, 1
+        while true do
+          local _, mEnd = text:find("<DMXMode[%s/>]", pos)
+          if not mEnd then break end
+          local n = tagAttrs(text, mEnd).Name
+          if n then modes[#modes + 1] = n end
+          pos = mEnd + 1
+        end
+        header.modes = modes
+      end
+      return header
     end
+
+    -- Pure-Lua 5.4 RFC 1951 raw Deflate decompressor + ZIP reader for GDTF description.xml (#151, bridge 0.60.0).
+    -- Only the EOCD, central directory and description.xml local entry are read from the .gdtf file (gobo PNGs and
+    -- 3D meshes are skipped). Bounded at maxOut bytes so a zip bomb or huge file cannot exhaust console memory.
+    local function readGdtfDescription(path, maxOut)
+      local function inflateRaw(src, limit)
+        local pos, len, bits, nbits = 1, #src, 0, 0
+        local function getBits(n)
+          while nbits < n do
+            local b = src:byte(pos)
+            if not b then error("truncated deflate stream") end
+            pos = pos + 1
+            bits = bits | (b << nbits)
+            nbits = nbits + 8
+          end
+          local v = bits & ((1 << n) - 1)
+          bits = bits >> n
+          nbits = nbits - n
+          return v
+        end
+        local function alignByte() bits, nbits = 0, 0 end
+        local function buildTree(lengths, count)
+          local blCount, maxLen = {}, 0
+          for i = 1, count do
+            local l = lengths[i] or 0
+            if l > 0 then
+              blCount[l] = (blCount[l] or 0) + 1
+              if l > maxLen then maxLen = l end
+            end
+          end
+          local nextCode, code = {}, 0
+          for b = 1, maxLen do
+            code = (code + (blCount[b - 1] or 0)) << 1
+            nextCode[b] = code
+          end
+          local byLen = {}
+          for i = 1, count do
+            local l = lengths[i] or 0
+            if l > 0 then
+              local t = byLen[l]
+              if not t then t = {}; byLen[l] = t end
+              t[nextCode[l]] = i - 1
+              nextCode[l] = nextCode[l] + 1
+            end
+          end
+          return byLen, maxLen
+        end
+        local function decodeSym(byLen, maxLen)
+          local code = 0
+          for l = 1, maxLen do
+            code = (code << 1) | getBits(1)
+            local t = byLen[l]
+            if t then
+              local sym = t[code]
+              if sym ~= nil then return sym end
+            end
+          end
+          error("invalid huffman code")
+        end
+        local FIXED_LIT, FIXED_LIT_MAX, FIXED_DIST, FIXED_DIST_MAX
+        do
+          local ll, dl = {}, {}
+          for i = 1, 144 do ll[i] = 8 end
+          for i = 145, 256 do ll[i] = 9 end
+          for i = 257, 280 do ll[i] = 7 end
+          for i = 281, 288 do ll[i] = 8 end
+          for i = 1, 32 do dl[i] = 5 end
+          FIXED_LIT, FIXED_LIT_MAX = buildTree(ll, 288)
+          FIXED_DIST, FIXED_DIST_MAX = buildTree(dl, 32)
+        end
+        local CL_ORDER = { 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 }
+        local LEN_BASE = { 3,4,5,6,7,8,9,10, 11,13,15,17, 19,23,27,31, 35,43,51,59, 67,83,99,115, 131,163,195,227, 258 }
+        local LEN_EXTRA = { 0,0,0,0,0,0,0,0, 1,1,1,1, 2,2,2,2, 3,3,3,3, 4,4,4,4, 5,5,5,5, 0 }
+        local DIST_BASE = { 1,2,3,4, 5,7, 9,13, 17,25, 33,49, 65,97, 129,193, 257,385, 513,769, 1025,1537, 2049,3073, 4097,6145, 8193,12289, 16385,24577 }
+        local DIST_EXTRA = { 0,0,0,0, 1,1, 2,2, 3,3, 4,4, 5,5, 6,6, 7,7, 8,8, 9,9, 10,10, 11,11, 12,12, 13,13 }
+        local out, nout = {}, 0
+        while nout < limit do
+          local bfinal = getBits(1)
+          local btype = getBits(2)
+          if btype == 0 then
+            alignByte()
+            if pos + 3 > len then error("truncated stored block") end
+            local blen, nlen = string.unpack("<I2I2", src, pos)
+            pos = pos + 4
+            if (blen ~ 0xffff) ~= nlen then error("corrupt stored block length") end
+            if pos + blen - 1 > len then error("truncated stored block data") end
+            local take = math.min(blen, limit - nout)
+            for i = 0, take - 1 do nout = nout + 1; out[nout] = src:byte(pos + i) end
+            pos = pos + blen
+          elseif btype == 1 or btype == 2 then
+            local litTree, litMax, distTree, distMax
+            if btype == 1 then
+              litTree, litMax, distTree, distMax = FIXED_LIT, FIXED_LIT_MAX, FIXED_DIST, FIXED_DIST_MAX
+            else
+              local hlit = getBits(5) + 257
+              local hdist = getBits(5) + 1
+              local hclen = getBits(4) + 4
+              local cl = {}
+              for i = 1, hclen do cl[CL_ORDER[i] + 1] = getBits(3) end
+              local clTree, clMax = buildTree(cl, 19)
+              local total, lens, idx = hlit + hdist, {}, 0
+              while idx < total do
+                local sym = decodeSym(clTree, clMax)
+                if sym < 16 then
+                  idx = idx + 1; lens[idx] = sym
+                elseif sym == 16 then
+                  if idx == 0 then error("bad repeat code") end
+                  local rep, prev = getBits(2) + 3, lens[idx]
+                  if idx + rep > total then error("code length overflow") end
+                  for _ = 1, rep do idx = idx + 1; lens[idx] = prev end
+                elseif sym == 17 then
+                  local rep = getBits(3) + 3
+                  if idx + rep > total then error("code length overflow") end
+                  for _ = 1, rep do idx = idx + 1; lens[idx] = 0 end
+                elseif sym == 18 then
+                  local rep = getBits(7) + 11
+                  if idx + rep > total then error("code length overflow") end
+                  for _ = 1, rep do idx = idx + 1; lens[idx] = 0 end
+                else
+                  error("bad code length symbol")
+                end
+              end
+              local ll, dl = {}, {}
+              for i = 1, hlit do ll[i] = lens[i] end
+              for i = 1, hdist do dl[i] = lens[hlit + i] end
+              litTree, litMax = buildTree(ll, hlit)
+              distTree, distMax = buildTree(dl, hdist)
+            end
+            while nout < limit do
+              local sym = decodeSym(litTree, litMax)
+              if sym < 256 then
+                nout = nout + 1; out[nout] = sym
+              elseif sym == 256 then
+                break
+              elseif sym <= 285 then
+                local li = sym - 256
+                local mlen = LEN_BASE[li] + (LEN_EXTRA[li] > 0 and getBits(LEN_EXTRA[li]) or 0)
+                local dsym = decodeSym(distTree, distMax)
+                if dsym > 29 then error("bad distance symbol") end
+                local di = dsym + 1
+                local dist = DIST_BASE[di] + (DIST_EXTRA[di] > 0 and getBits(DIST_EXTRA[di]) or 0)
+                if dist > nout then error("distance past output start") end
+                local take = math.min(mlen, limit - nout)
+                for _ = 1, take do nout = nout + 1; out[nout] = out[nout - dist] end
+              else
+                error("bad literal/length symbol")
+              end
+            end
+          else
+            error("invalid deflate block type")
+          end
+          if bfinal == 1 then break end
+        end
+        local chunks = {}
+        for i = 1, nout, 4096 do chunks[#chunks + 1] = string.char(table.unpack(out, i, math.min(nout, i + 4095))) end
+        return table.concat(chunks)
+      end
+      local f = io.open(path, "rb")
+      if not f then return nil, "cannot be opened" end
+      local ok, res, why = pcall(function()
+        local fsize = f:seek("end")
+        if not fsize or fsize < 22 then return nil, "not a zip file" end
+        local tailLen = math.min(fsize, 65557)
+        f:seek("set", fsize - tailLen)
+        local tail = f:read(tailLen) or ""
+        local eocd
+        for i = #tail - 21, 1, -1 do
+          local sig = string.unpack("<I4", tail, i)
+          if sig == 0x06054b50 then
+            local commentLen = string.unpack("<I2", tail, i + 20)
+            if i - 1 + 22 + commentLen == #tail then eocd = i; break end
+          end
+        end
+        if not eocd then return nil, "not a zip file" end
+        local count, cdSize, cdOffset = string.unpack("<I2I4I4", tail, eocd + 10)
+        if count == 0xffff or cdOffset == 0xffffffff or cdSize == 0xffffffff then return nil, "zip64 is not supported" end
+        if cdSize > 2 * 1024 * 1024 or cdOffset + cdSize > fsize then return nil, "damaged zip central directory" end
+        f:seek("set", cdOffset)
+        local cd = f:read(cdSize) or ""
+        local p, chosen = 1, nil
+        for _ = 1, count do
+          if p + 45 > #cd or string.unpack("<I4", cd, p) ~= 0x02014b50 then return nil, "damaged zip central directory" end
+          local flags, method, _, _, _, comp, size = string.unpack("<I2I2I2I2I4I4I4", cd, p + 8)
+          local nameLen, extraLen, commLen = string.unpack("<I2I2I2", cd, p + 28)
+          local localOff = string.unpack("<I4", cd, p + 42)
+          if p + 45 + nameLen > #cd then return nil, "damaged zip central directory" end
+          local ename = cd:sub(p + 46, p + 45 + nameLen)
+          if ename == "description.xml" or (not chosen and ename:lower() == "description.xml") then
+            chosen = { exact = ename == "description.xml", flags = flags, method = method, comp = comp, size = size, localOff = localOff }
+            if chosen.exact then break end
+          end
+          p = p + 46 + nameLen + extraLen + commLen
+        end
+        if not chosen then return nil, "no description.xml in GDTF" end
+        if (chosen.flags & 1) ~= 0 then return nil, "description.xml is encrypted" end
+        if chosen.comp > XML_READ_MAX then return nil, "description.xml is larger than limit" end
+        if chosen.localOff + 30 > fsize then return nil, "damaged description.xml entry" end
+        f:seek("set", chosen.localOff)
+        local lh = f:read(30) or ""
+        if #lh < 30 or string.unpack("<I4", lh, 1) ~= 0x04034b50 then return nil, "damaged description.xml entry" end
+        local ln, le = string.unpack("<I2I2", lh, 27)
+        local dataOff = chosen.localOff + 30 + ln + le
+        if dataOff + chosen.comp > fsize then return nil, "truncated description.xml entry" end
+        f:seek("set", dataOff)
+        local comp = f:read(chosen.comp) or ""
+        if #comp < chosen.comp then return nil, "truncated description.xml entry" end
+        if chosen.method == 0 then return comp:sub(1, maxOut) end
+        if chosen.method == 8 then return inflateRaw(comp, maxOut) end
+        return nil, "unsupported zip compression method " .. tostring(chosen.method)
+      end)
+      f:close()
+      if not ok then return nil, tostring(res) end
+      return res, why
+    end
+
+    local limit = withModes and XML_READ_MAX or XML_HEADER_READ
+    local raw, readErr
+    if e.format == "xml" then
+      local f = io.open(e.path, "rb")
+      if not f then headerCache[key] = { why = "cannot be opened" }; return nil, "cannot be opened" end
+      raw = f:read(limit) or ""
+      f:close()
+    else
+      raw, readErr = readGdtfDescription(e.path, limit)
+      if not raw then headerCache[key] = { why = readErr, modes = withModes or nil }; return nil, readErr end
+    end
+    local header, why = parseFixtureXml(raw, withModes)
+    if not header then headerCache[key] = { why = why, modes = withModes or nil }; return nil, why end
     headerCache[key] = { header = header, modes = withModes or nil }
     return header
   end
@@ -5182,21 +5414,33 @@ do
     return entries, paths, failed
   end
 
-  -- Show types matching a library entry by manufacturer and name, ignoring case (a .pxml file name carries
-  -- both in lower case: "generic@dimmer" is "Dimmer" by "Generic", live 2026-10-15).
-  -- Library file names spell spaces as underscores (Chauvet_DJ@Sentinel_Spot_Q60_ILS@...gdtf for "Chauvet DJ",
-  -- "Sentinel Spot Q60 ILS"), so names compare ignoring case, underscores and repeated spaces.
+  -- Show types matching a library entry by GUID (FixtureTypeID / Guid) or by manufacturer and name, ignoring
+  -- case, underscores and repeated spaces (a .pxml file name carries both in lower case: "generic@dimmer" is
+  -- "Dimmer" by "Generic", live 2026-10-15; library file names spell spaces as underscores).
   local function sameName(a, b)
     local function norm(v) return v and (tostring(v):lower():gsub("_", " "):gsub("%s+", " "):gsub("^ ", ""):gsub(" $", "")) or nil end
     return norm(a) ~= nil and norm(a) == norm(b)
   end
 
-  local function typesMatching(p, manufacturer, name)
+  local function typesMatching(p, manufacturer, name, guid)
+    local function sameGuid(a, b)
+      local function norm(v)
+        if type(v) ~= "string" then return nil end
+        local h = v:gsub("[^%x]", ""):upper()
+        if h == "" or h:match("^0+$") then return nil end
+        return h
+      end
+      local na, nb = norm(a), norm(b)
+      return na ~= nil and na == nb
+    end
     local out = {}
-    if not name then return out end
+    if not name and not guid then return out end
     for _, t in ipairs(p.FixtureTypes:Children()) do
-      if sameName(safeProp(t, "name"), name) and (manufacturer == nil or sameName(displayProp(t, "Manufacturer"), manufacturer)) then
-        out[#out + 1] = { no = safeProp(t, "no"), name = tostring(safeProp(t, "name")), manufacturer = displayProp(t, "Manufacturer"), guid = displayProp(t, "Guid") }
+      local tGuid = displayProp(t, "Guid")
+      local byGuid = guid ~= nil and sameGuid(tGuid, guid)
+      local byName = name ~= nil and sameName(safeProp(t, "name"), name) and (manufacturer == nil or sameName(displayProp(t, "Manufacturer"), manufacturer))
+      if byGuid or byName then
+        out[#out + 1] = { no = safeProp(t, "no"), name = tostring(safeProp(t, "name")), manufacturer = displayProp(t, "Manufacturer"), guid = tGuid }
       end
     end
     return out
@@ -5205,25 +5449,29 @@ do
   local function entryOut(e, p, withHeader)
     local out = { source = e.source, file = e.file, format = e.format, size = e.size, manufacturer = e.manufacturer, model = e.model, revision = e.revision,
       verified = e.verified, set = lower(e.manufacturer) == "set" }
-    if withHeader and e.format == "xml" then
-      local h, why = readXmlHeader(e, true)
+    local h, why
+    if withHeader and (e.format == "xml" or e.format == "gdtf") then
+      h, why = readHeader(e, true)
       if h then
         out.name = h.name; out.manufacturer = h.manufacturer or out.manufacturer; out.shortName = h.shortName; out.description = h.description
+        out.guid = h.guid
         out.modes = emptyArray(h.modes)
-      else
+      elseif e.format == "xml" or why ~= "cannot be opened" then
         out.headerError = why
       end
     end
     out.set = out.set or lower(out.manufacturer) == "set"
     out.modesKnown = out.modes ~= nil
-    -- Without the header in the output (compact), the show types still match by the header's identity: the light,
-    -- cached read the search uses, since a file name need not name the fixture.
-    local manufacturer, name = out.manufacturer, out.name or out.model
-    if not withHeader and e.format == "xml" then
-      local h = readXmlHeader(e, false)
-      if h then manufacturer = h.manufacturer or manufacturer; name = h.name or name end
+    -- Without the header in the output (compact), the show types still match by the header's identity (Name,
+    -- Manufacturer and FixtureTypeID/Guid for both .xml and .gdtf, #151, bridge 0.60.0), falling back to the
+    -- file name when no header name is readable.
+    if not withHeader and (e.format == "xml" or e.format == "gdtf") then
+      h = readHeader(e, false)
     end
-    local inShow = typesMatching(p, manufacturer, name)
+    local manufacturer = (h and h.manufacturer) or out.manufacturer
+    local name = (h and h.name) or out.model
+    local guid = h and h.guid or nil
+    local inShow = typesMatching(p, manufacturer, name, guid)
     out.inShow = emptyArray(inShow)
     return out
   end
@@ -5259,8 +5507,8 @@ do
       if exact then
         keep = e.file == exact
       else
-        -- An .xml file is searched by its header too (a file name need not name the manufacturer).
-        local h = e.format == "xml" and readXmlHeader(e, false) or nil
+        -- An .xml or .gdtf file is searched by its header too (a file name need not name the fixture or manufacturer).
+        local h = (e.format == "xml" or e.format == "gdtf") and readHeader(e, false) or nil
         local manufacturer = (h and h.manufacturer) or e.manufacturer
         keep = args.includeSets == true or (lower(e.manufacturer) ~= "set" and lower(manufacturer) ~= "set")
         if keep and #words > 0 then
