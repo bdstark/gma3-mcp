@@ -1115,6 +1115,7 @@ export interface LibraryEntry {
   manufacturer?: string;
   model?: string;
   name?: string;
+  guid?: string;
   modes?: string[];
   modesKnown: boolean;
   verified: boolean;
@@ -1223,11 +1224,28 @@ export const sameName = (a: unknown, b: unknown): boolean => {
   return x !== undefined && x !== "" && x === norm(b);
 };
 
-/** Show types an import of the entry would duplicate: same name (or model) and manufacturer, by sameName. */
-export function matchingTypes(types: TypeRow[], entry: Pick<LibraryEntry, "manufacturer" | "model" | "name">): TypeRow[] {
+/** Compare two GUIDs ignoring hyphens, braces, whitespace and case; empty or all-zero GUIDs never match (#151). */
+export const sameGuid = (a: unknown, b: unknown): boolean => {
+  const norm = (v: unknown) => {
+    if (typeof v !== "string") return undefined;
+    const h = v.replace(/[^0-9a-f]/gi, "").toUpperCase();
+    return h === "" || /^0+$/.test(h) ? undefined : h;
+  };
+  const x = norm(a);
+  return x !== undefined && x === norm(b);
+};
+
+/**
+ * Show types an import of the entry would duplicate (#151): same GUID (GDTF FixtureTypeID / XML Guid) when present,
+ * or same FixtureType name (falling back to the file-name model when the header gave no name) and manufacturer.
+ */
+export function matchingTypes(types: TypeRow[], entry: Pick<LibraryEntry, "manufacturer" | "model" | "name" | "guid">): TypeRow[] {
   const name = entry.name ?? entry.model;
-  if (!name) return [];
-  return types.filter((x) => sameName(x.name, name) && (entry.manufacturer === undefined || sameName(x.manufacturer, entry.manufacturer)));
+  return types.filter(
+    (x) =>
+      sameGuid(x.guid, entry.guid) ||
+      (name !== undefined && sameName(x.name, name) && (entry.manufacturer === undefined || sameName(x.manufacturer, entry.manufacturer))),
+  );
 }
 
 export async function patchImport(ctx: ToolContext, raw: ImportArgs): Promise<OperationResult> {
@@ -1302,7 +1320,7 @@ export async function patchImport(ctx: ToolContext, raw: ImportArgs): Promise<Op
             const got = last.added[0];
             const expectName = entry?.name ?? entry?.model;
             const expectMan = entry?.manufacturer;
-            if (expectName && !sameName(got.name, expectName) && expectMan && !sameName(got.manufacturer, expectMan)) {
+            if (!sameGuid(got.guid, entry?.guid) && expectName && !sameName(got.name, expectName) && expectMan && !sameName(got.manufacturer, expectMan)) {
               return asRead({ name: "wait_import", status: "failed", op: "patch.importState", error: `the new type "${got.name}" by ${got.manufacturer ?? "?"} matches neither the name nor the manufacturer of ${file}; it is not claimed as this import`, detail: last });
             }
             imported = got;
@@ -1560,7 +1578,7 @@ export const registerPatchTools: RegisterTools = (server, ctx) => {
         "Read-only. Searches the fixture types the console can import: its grandMA3 library (a few fixtures plus scenery), its grandMA2 library (about 11 500 fixtures, the main one), the user library and WorldServer downloads (.xml and .gdtf). " +
         "Every word of query must occur in the manufacturer, model or file name (case-insensitive), e.g. \"chauvet festoon\" or \"mega hex\". Each entry has the source, the file name to pass to gma3_patch_import, manufacturer and model, " +
         "the mode names when the file is readable (grandMA3 and user .xml; grandMA2 .pxml files are encrypted, so their modes are known only after the import: gma3_patch_types then lists them), " +
-        "verified (false for user-library .xml and WorldServer files, whose import is not verified on the console yet; user-library .gdtf is verified) and inShow: show types already matching it by manufacturer and name (importing again would add a duplicate). " +
+        "verified (false for user-library .xml and WorldServer files, whose import is not verified on the console yet; user-library .gdtf is verified) and inShow: show types already matching it by FixtureType GUID, name and manufacturer (read from .xml and .gdtf headers since bridge 0.60.0, falling back to the file name; importing again would add a duplicate). " +
         "Scenery (set@ files) is left out unless include_sets. Paginated (limit default 50, max 500; nextOffset is where the next page starts). " +
         "compact: true lists file names only, per library, with inShow and notVerified (also per library) for the files that have them (default limit 500): use it for a broad query (a manufacturer) and ask for the full entries of the files you need. " +
         `Every page is cut to about ${LIBRARY_MAX_CHARS / 1000}000 characters so it fits the client; the result says truncated when it was. gma3_patch_library_add puts a .gdtf or .xml file into the user library. Needs bridge 0.26.0.`,
