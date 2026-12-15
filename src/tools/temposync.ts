@@ -15,6 +15,7 @@
  */
 import { z } from "zod";
 import type { Gma3Bridge } from "../bridge.js";
+import { requestWhenFree } from "../busy.js";
 import { asRead, buildResult, commandStep, notRequested, stepFromError, unavailable, validationFailure, type OperationResult, type StepResult, type Verification } from "../results.js";
 import { json, operation, type RegisterTools, type ToolContext } from "./context.js";
 import { readTargetState, FRAME_DELAY_MS } from "./livestate.js";
@@ -392,7 +393,10 @@ export async function configureTempoSync(ctx: ToolContext, raw: Record<string, u
       }
       try {
         const opName = w.value === null ? "vars.delete" : "vars.set";
-        const r = (await ctx.bridge.request(opName, w.value === null ? { scope: "global", name: `BeatSync.${w.key}` } : { scope: "global", name: `BeatSync.${w.key}`, value: w.value, type: "text" }, t)) as { after?: { exists?: unknown; value?: unknown } } | null;
+        // Once a variable was written, a [busy] refusal is waited out: the plugin must not be left with half of it.
+        const wrote = steps.some((s) => s.op === "vars.set" || s.op === "vars.delete");
+        const send = (args: Record<string, unknown>) => (wrote ? requestWhenFree(ctx.bridge, opName, args, t) : ctx.bridge.request(opName, args, t));
+        const r = (await send(w.value === null ? { scope: "global", name: `BeatSync.${w.key}` } : { scope: "global", name: `BeatSync.${w.key}`, value: w.value, type: "text" })) as { after?: { exists?: unknown; value?: unknown } } | null;
         // Each write is judged by the console's own after-read before the next one is sent (review of PR #67): a
         // running plugin must not pick up a configuration only partly as asked.
         const after = r?.after;

@@ -30,6 +30,7 @@ write(manual, "keyword_atplus.html", page("At+", "At plus body"));
 write(manual, "keyword_gominus.html", page("Go-", "Go minus body"));
 write(manual, "cue_timing.html", page("Cue Timing", "timing body"));
 write(manual, "cue_tracking.html", page("Cue Tracking", "tracking body"));
+write(manual, "Topic_Zebra.html", page("Topic Zebra", "zebra body"));
 write(manual, "notes.txt", "not a page");
 write(outside, "secret.html", page("Secret", "must never be served"));
 // A link inside the manual folder that leads outside it must be ignored...
@@ -95,8 +96,17 @@ test("a dangling symlink is ignored", () => {
 test("listHelpPages lists only .html pages with their article titles", () => {
   const pages = listHelpPages();
   const files = pages.map((p) => p.file).sort();
-  assert.deepEqual(files, ["cue_timing.html", "cue_tracking.html", "keyword_alias.html", "keyword_atplus.html", "keyword_gominus.html", "keyword_store.html"]);
+  assert.deepEqual(files, ["Topic_Zebra.html", "cue_timing.html", "cue_tracking.html", "keyword_alias.html", "keyword_atplus.html", "keyword_gominus.html", "keyword_store.html"]);
   assert.equal(pages.find((p) => p.file === "cue_timing.html")?.title, "Cue Timing");
+});
+
+test("single-match lookup resolves mixed-case filenames directly without recursing", () => {
+  const byWord = lookupHelp("zebra");
+  assert.equal(byWord.page, "Topic_Zebra.html");
+  assert.match(byWord.text ?? "", /zebra body/);
+  const byExact = lookupHelp("Topic_Zebra.html");
+  assert.equal(byExact.page, "Topic_Zebra.html");
+  assert.match(byExact.text ?? "", /zebra body/);
 });
 
 test("substring search returns matches, and a single match resolves to the page", () => {

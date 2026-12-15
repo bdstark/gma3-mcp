@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { startHarness } from "./helpers/tool-harness.js";
+import { refuseBusy } from "./helpers/busy.ts";
 import { BridgeReplyError } from "./helpers/fake-bridge.js";
 import { registerPhaserRecipeTools, numberMatches } from "../src/tools/phaserrecipes.js";
 
@@ -877,6 +878,28 @@ test("edit preview: checks and the plan, nothing sent", async () => {
     assert.equal(result.preview, true);
     assert.deepEqual(result.plan, ["set Preset 21.9005.2 PHASEFROMX=0", "set Preset 21.9005.2 PHASETOX=180", "set Preset 21.9005 Name=X", "Cook Preset 21.9005 /MergeLowPriority"]);
     assert.deepEqual(cmds, []);
+  } finally {
+    await h.close();
+  }
+});
+
+test("busy: the Cancel of \"Update last object?\" waits for the input owner", async () => {
+  const { h, c, pressed } = await setup();
+  h.fake.onCommand((command) => {
+    if (command.startsWith("Store Preset 1.9010 /NoConfirmation")) {
+      c.preset = true;
+      c.pending = true;
+    } else if (command === "Delete Preset 1.9010 /NoConfirmation") c.preset = false;
+    else if (command === "ClearAll") c.values = 0;
+    return "OK";
+  });
+  try {
+    const refused = refuseBusy(h.fake, "dialog.press", 2);
+    const { result } = await h.callJson("gma3_edit_phaser_recipe", ARGS);
+    assert.equal(refused.length, 2);
+    assert.deepEqual(pressed.map((p) => p.button), ["Cancel"]);
+    assert.match(result.summary, /cancelled \(never OK/);
+    assert.equal(c.preset, false);
   } finally {
     await h.close();
   }

@@ -1149,6 +1149,37 @@ do
     r = request(op, { exclusive = true }, nil, B)
     check(op .. " (SU-03) is refused as busy while the interaction is open", r.ok == false and r.code == "busy", r.error)
   end
+  -- Exhaustive admission classification check: every op in ops must be classified, GUARDED_OPS must
+  -- match the "mutation" class exactly, every mutation op must be refused [busy] while busy, and
+  -- cleanup (undo.close) / disk-only file-io (patch.libraryAdd) must not be refused [busy].
+  do
+    local VALID = { read = true, mutation = true, cleanup = true, ["file-io"] = true, conditional = true, input = true, control = true }
+    local unclassified, badClass, staleClass, missingGuard, extraGuard, unrefused = {}, {}, {}, {}, {}, {}
+    for name in pairs(state._ops) do
+      local cls = state._opClass[name]
+      if cls == nil then unclassified[#unclassified + 1] = name
+      elseif not VALID[cls] then badClass[#badClass + 1] = name .. "=" .. tostring(cls) end
+      if cls == "mutation" then
+        if not state._guardedOps[name] then missingGuard[#missingGuard + 1] = name end
+        local res = request(name, { exclusive = true }, nil, B)
+        if res.ok ~= false or res.code ~= "busy" then unrefused[#unrefused + 1] = name .. "(" .. tostring(res.code or res.error) .. ")" end
+      elseif state._guardedOps[name] then
+        extraGuard[#extraGuard + 1] = name .. "(" .. tostring(cls) .. ")"
+      end
+    end
+    for name in pairs(state._opClass) do if not state._ops[name] then staleClass[#staleClass + 1] = name end end
+    for name in pairs(state._guardedOps) do if not state._ops[name] then extraGuard[#extraGuard + 1] = name .. "(missing)" end end
+    table.sort(unclassified); table.sort(badClass); table.sort(staleClass); table.sort(missingGuard); table.sort(extraGuard); table.sort(unrefused)
+    check("every bridge op has a valid admission class", #unclassified == 0 and #badClass == 0 and #staleClass == 0,
+      "unclassified=" .. table.concat(unclassified, ",") .. " bad=" .. table.concat(badClass, ",") .. " stale=" .. table.concat(staleClass, ","))
+    check("GUARDED_OPS matches the mutation class exactly", #missingGuard == 0 and #extraGuard == 0,
+      "missing=" .. table.concat(missingGuard, ",") .. " extra=" .. table.concat(extraGuard, ","))
+    check("every mutation op is refused [busy] while an interaction is open", #unrefused == 0, table.concat(unrefused, ", "))
+    local rClose = request("undo.close", {}, nil, B)
+    check("undo.close (cleanup) is never refused [busy]", rClose.ok == true and rClose.result.closed == false, J(rClose))
+    local rUpload = request("patch.libraryAdd", {}, nil, B)
+    check("patch.libraryAdd (file-io) is not refused [busy]", rUpload.ok == false and rUpload.code ~= "busy", J(rUpload))
+  end
   r = request("ping", {}, nil, B)
   check("ping reports the busy owner", r.ok and r.result.input.busy.reason == "interaction" and r.result.input.interaction == IA, J(r.result.input))
   r = request("input.release", { key = "PLEASE" }, nil, B)
@@ -1569,7 +1600,7 @@ do
   r = request("feedback.read", {}, nil, C)
   check("feedback.read without items is refused with a code", r.ok == false and r.code == "no-items", r.error)
   r = request("feedback.read", { readers = { "commandText", "lastCommand", "blind", "solo", "page", "freeze", "selectedSequence", "previewBar", "sequenceActive" }, displays = { 1, 2, 9 }, executors = { 201, 202 }, sequences = { 5, 6 } }, nil, C)
-  check("feedback.read answers with Lua disabled", r.ok and r.result.atomic == false and r.result.epoch == 1 and r.result.bridgeVersion == "0.58.0" and r.result.module.version == feedbackModule.VERSION and r.result.identity.showFile == "mcp-test-disposable", J(r))
+  check("feedback.read answers with Lua disabled", r.ok and r.result.atomic == false and r.result.epoch == 1 and r.result.bridgeVersion == "0.59.0" and r.result.module.version == feedbackModule.VERSION and r.result.identity.showFile == "mcp-test-disposable", J(r))
   local by = {}
   if r.ok then for _, it in ipairs(r.result.items) do by[it.key] = it end end
   check("feedback.read: command text and last command are raw observations", by.commandText and by.commandText.value == "Store " and by.lastCommand.value == "Go+ Sequence 5 : OK" and by.lastCommand.note:find("not confirmation"), J(by.lastCommand))
@@ -1682,7 +1713,7 @@ do
   end
   local C = { id = 71 }
   r = request("feedback.context", { executors = { 201, 202 } }, nil, C)
-  check("feedback.context answers with Lua and input disabled", r.ok and r.result.bridgeVersion == "0.58.0" and r.result.module.version == feedbackModule.VERSION and r.result.atomic == false and r.result.generation == 1 and r.result.generationChanged == false and r.result.identity.showFile == "mcp-test-disposable" and r.result.identity.dataPool.name == "Default", J(r))
+  check("feedback.context answers with Lua and input disabled", r.ok and r.result.bridgeVersion == "0.59.0" and r.result.module.version == feedbackModule.VERSION and r.result.atomic == false and r.result.generation == 1 and r.result.generationChanged == false and r.result.identity.showFile == "mcp-test-disposable" and r.result.identity.dataPool.name == "Default", J(r))
   check("feedback.context: authoritative display, bank/page, slots with availability and value", r.ok and r.result.authoritativeDisplay.rule == "configured" and r.result.encoder.value.bank.name == "Color" and r.result.encoder.value.page.name == "RGB" and r.result.slots.value.slots[1].name == "ColorRGB_R" and r.result.slots.value.slots[1].availability == "available" and r.result.slots.value.slots[1].absolute == 50 and r.result.slots.value.slots[1].unit == "None" and r.result.slots.value.slots[2].valueState == "empty" and r.result.executorPage.no == 1, J(r.result.slots))
   check("feedback.context: executor targets with functions, level and playback-target status", r.ok and #r.result.executors == 2 and r.result.executors[1].value.functions.keyPress == "Temp" and r.result.executors[1].value.level.value == 100 and r.result.executors[1].value.playbackTarget == true and r.result.executors[2].value.empty == true and r.result.executors[2].value.reserved == nil, J(r.result.executors))
   check("feedback.context: nested fields survive the serialiser depth bound", r.ok and type(r.result.slots.value.slots[1].feature) == "string" and type(r.result.executors[1].value.assigned.name) == "string")

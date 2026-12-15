@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { startHarness, type Harness } from "./helpers/tool-harness.js";
+import { refuseBusy } from "./helpers/busy.ts";
 import { BridgeReplyError, SILENT } from "./helpers/fake-bridge.js";
 import { registerPatchMoveTools, samePose, worldPose } from "../src/tools/patchmove.js";
 
@@ -681,5 +682,20 @@ test("gma3_patch_retype: a clean retype of 50 fixtures lists fid and [before, af
     } finally {
       await h.close();
     }
+  }
+});
+
+test("busy: the Cancel after a refused answer waits for the input owner; the dialog does not stay open", async () => {
+  const { h, w } = await setup();
+  try {
+    const refused = refuseBusy(h.fake, "patch.moveAnswer", 3);
+    const { result } = await h.callJson("gma3_patch_move", { fids: [101], parent: 1, exclusive: true });
+    assert.deepEqual(refused.map((r) => r.args.button), ["Absolute", "Cancel", "Cancel"], "the answer itself is sent once");
+    assert.equal(result.outcome, "failed");
+    assert.deepEqual(w.answered, ["Cancel"]);
+    assert.equal(result.copyLeftOpen, false);
+    assert.equal(w.live.find((x) => x.fid === 101)!.parent, null);
+  } finally {
+    await h.close();
   }
 });

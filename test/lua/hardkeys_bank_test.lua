@@ -732,4 +732,5 @@ do
 end
 
 print(string.format("\n%d passed, %d failed", passes, failures))
+print(failures == 0 and "ALL PASSED" or "FAILED")
 os.exit(failures == 0 and 0 or 1)

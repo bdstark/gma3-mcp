@@ -13,7 +13,9 @@ import { configureOsc, explainOsc, registerOscTools, testOscInput, type OscState
 import { MutationLock } from "../src/mutations.ts";
 import type { ToolContext } from "../src/tools/context.ts";
 import { startHarness, type Harness } from "./helpers/tool-harness.ts";
-import { SILENT } from "./helpers/fake-bridge.ts";
+import { BridgeReplyError, SILENT } from "./helpers/fake-bridge.ts";
+import { refuseBusy } from "./helpers/busy.ts";
+import { BUSY_RETRY } from "../src/busy.ts";
 
 type Line = Record<string, string>;
 
@@ -427,4 +429,112 @@ test("gma3_test_osc_input over real UDP: a socket playing the console decodes /c
   } finally {
     sock.close();
   }
+});
+
+/** Run with a short busy wait: the give-up path. */
+async function shortWait(ms: number, fn: () => Promise<void>) {
+  const was = { ...BUSY_RETRY };
+  Object.assign(BUSY_RETRY, { waitMs: ms, pollMs: 20 });
+  try {
+    await fn();
+  } finally {
+    Object.assign(BUSY_RETRY, was);
+  }
+}
+
+const inputOn = (a: Record<string, unknown>) => a.property === "EnableInput" && a.value === "Yes";
+
+test("busy: a re-bind whose enable is refused [busy] waits, and input is on again", async () => {
+  const refused = refuseBusy(h.fake, "osc.set", 3, inputOn);
+  const r = await configureOsc(ctx, { lines: [{ line: 1, port: 8013 }], exclusive: true, network: true });
+  assert.equal(r.outcome, "succeeded", JSON.stringify(r.steps));
+  assert.equal(refused.length, 3);
+  assert.equal(osc.base.EnableInput, "Yes");
+  assert.deepEqual(osc.bound, [8013]);
+});
+
+test("busy: a first write that is refused is reported at once; nothing changed", async () => {
+  const refused = refuseBusy(h.fake, "osc.set", Infinity);
+  const r = await configureOsc(ctx, { lines: [{ line: 1, port: 8013 }], exclusive: true, network: true });
+  assert.equal(r.outcome, "failed");
+  assert.equal(refused.length, 1);
+  assert.equal(osc.lines[0].Port, "8000");
+  assert.equal(osc.base.EnableInput, "Yes");
+});
+
+test("busy: lines changed during the wait: the enable is not sent, and input off is reported", async () => {
+  refuseBusy(h.fake, "osc.set", 1, inputOn, () => setTimeout(() => osc.lines.push(osc.line({ ReceiveCommand: "Yes", Port: "9999" })), 30));
+  const r = await configureOsc(ctx, { lines: [{ line: 1, port: 8013 }], exclusive: true, network: true });
+  assert.equal(r.outcome, "partial");
+  assert.match(JSON.stringify(r.steps), /changed elsewhere/);
+  assert.equal(osc.base.EnableInput, "No", "somebody's new command line is not opened by this call");
+  assert.ok((r.warnings ?? []).some((w) => /reads off now.*enable_input: true/.test(w)), JSON.stringify(r.warnings));
+});
+
+test("busy: an owner that does not finish: the call stops, bounded, and reports input off", async () => {
+  await shortWait(150, async () => {
+    refuseBusy(h.fake, "osc.set", Infinity, inputOn);
+    const r = await configureOsc(ctx, { lines: [{ line: 1, port: 8013 }], exclusive: true, network: true });
+    assert.equal(r.outcome, "partial");
+    assert.match(JSON.stringify(r.steps), /refused for 0\.\d s/);
+    assert.ok((r.warnings ?? []).some((w) => /reads off now.*enable_input: true/.test(w)), JSON.stringify(r.warnings));
+  });
+});
+
+test("busy: the loopback test's marker is deleted once the owner finishes; otherwise the reason is reported", async () => {
+  const refused = refuseBusy(h.fake, "vars.delete", 2);
+  const r = await testOscInput(ctx, {}, fakeSend);
+  assert.equal(r.outcome, "succeeded", JSON.stringify(r.steps));
+  assert.equal(refused.length, 2);
+  assert.equal(osc.vars.has("McpOscTest"), false);
+  await shortWait(100, async () => {
+    refuseBusy(h.fake, "vars.delete", Infinity);
+    const left = await testOscInput(ctx, {}, fakeSend);
+    assert.match(String(left.steps.find((s) => s.name === "delete_marker")!.error), /still there after the delete \(\[busy\].*refused for/);
+  });
+});
+
+test("busy (Codex review of #167): a line changed before the first read after the refusal is no configuration to write into", async () => {
+  // At the moment of the refusal, and between the last successful write and the refused one: both are too early for
+  // a comparison that starts at the refusal.
+  for (const when of ["at the refusal", "before it"]) {
+    osc = new FakeOsc();
+    osc.install(h);
+    const change = () => void osc.lines.unshift(osc.line({ Name: "Theirs", ReceiveCommand: "Yes", Port: "9999" }));
+    if (when === "before it") {
+      const real = h.fake.handlerFor("osc.set")!;
+      h.fake.on("osc.set", (args, req) => {
+        const r = real(args, req);
+        if (args.property === "EnableInput" && args.value === "No") change();
+        return r;
+      });
+    }
+    refuseBusy(h.fake, "osc.set", 1, inputOn, () => when === "at the refusal" && change());
+    const r = await configureOsc(ctx, { lines: [{ line: 1, port: 8013 }], exclusive: true, network: true });
+    assert.equal(r.outcome, "partial", when);
+    assert.match(JSON.stringify(r.steps), /changed elsewhere/, when);
+    assert.equal(osc.base.EnableInput, "No", when);
+  }
+});
+
+test("busy: the known configuration follows this call's own adds, edits and removals", async () => {
+  osc.lines.push(osc.line({ Name: "Old", Port: "8100" }));
+  let last = "";
+  // Every write after the first is refused once.
+  for (const name of ["osc.set", "osc.addLine", "osc.removeLine"]) {
+    const real = h.fake.handlerFor(name)!;
+    h.fake.on(name, (args, req) => {
+      const key = name + JSON.stringify(args);
+      if (last === "" || last === key) {
+        last = last === "" ? "first" : "first-done";
+        return real(args, req);
+      }
+      last = key;
+      throw new BridgeReplyError("[busy] refused", "busy");
+    });
+  }
+  const r = await configureOsc(ctx, { lines: [{ line: 1, port: 8013 }, { add: true, port: 8020, prefix: "x", receive_command: true }, { line: 2, remove: true }], enable_output: true, exclusive: true, network: true });
+  assert.equal(r.outcome, "succeeded", JSON.stringify(r.steps));
+  assert.deepEqual(osc.lines.map((l) => `${l.Port}${l.Prefix}${l.ReceiveCommand}`), ["8013Yes", "8020xYes"]);
+  assert.equal(osc.base.EnableInput, "Yes");
 });

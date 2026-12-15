@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "repository": "https://github.com/bdstark/gma3-mcp",
-  "revision": "24b9154c35e59cc66ca6ab9abbc0c6896a6b52c8",
+  "revision": "d25cb7d8e8c24f0676b69ab25bbfa51133b27aa0",
   "license": "MIT",
   "modules": [
     {
@@ -14,9 +14,9 @@
     {
       "name": "gma3_mcp_feedback",
       "path": "plugin/gma3_mcp_feedback.lua",
-      "version": "0.8.0",
+      "version": "0.8.1",
       "apiVersion": 1,
-      "sha256": "b85598aa58d2a89f5fbb3aca43c0af2c731868af842654e17b6e95892db07f68"
+      "sha256": "4914f5a18cc52b64afa0987c503b8f3afc2b400d1d9e9ae5bc489859fe8f639b"
     },
     {
       "name": "gma3_mcp_control",
