@@ -168,25 +168,25 @@ decides. Groups, larger targets and old plugins skip the pre-check with a warnin
 
 ## gma3_set_color
 
-Set RGB colour, 0..100 % per component.
+Set RGB or HSB colour on an explicit target.
 
 | Parameter | Type | Meaning |
 | --- | --- | --- |
 | `fixtures` / `use_selection` / `add_to_selection` / `verify` / `check_attributes` | as above | Target and verification. |
-| `red`, `green`, `blue` | number 0..100, all required | Percent of `ColorRGB_R`, `ColorRGB_G`, `ColorRGB_B`. |
+| `red`, `green`, `blue` | number 0..100 | Percent of `ColorRGB_R`, `ColorRGB_G`, `ColorRGB_B`. Give all three, or give HSB instead. |
+| `hue`, `saturation`, `brightness` | number (`hue` 0..360 deg; `saturation`, `brightness` 0..100 %) | Converted to `ColorRGB_R/G/B` percent before sending (RGB-only fixtures and cells reject `HSB_Hue` even though the attribute definition exists). Reported in a `convert_hsb` step and read back as RGB. Mutually exclusive with `red`/`green`/`blue`. |
 
-Commands: target steps as in `gma3_set_attribute` (2–4), then
+Commands: target steps as in `gma3_set_attribute` (2–4), an optional `convert_hsb` read step when HSB input was given, then
 
 5. `Attribute "ColorRGB_R" At Absolute Percent <red>`
 6. `Attribute "ColorRGB_G" At Absolute Percent <green>`
 7. `Attribute "ColorRGB_B" At Absolute Percent <blue>`
 
 A rejected component stops the sequence: e.g. red accepted, green rejected → `partial`, blue `skipped`.
-Selection / programmer impact as for `gma3_set_attribute`. Verification `unavailable`. Only the
-documented `ColorRGB_*` attributes are supported (no colour wheels, no CMY, no `ColorAdd_*`). Fixtures
-without RGB mixing are **not** pre-checked: if the console rejects the command the result is `failed`
-or `partial` with the feedback in the step; if it silently accepts it, the result is `succeeded` with
-`verification: unavailable` — never a verified success.
+Selection / programmer impact as for `gma3_set_attribute`. Only the documented `ColorRGB_*` attributes are
+supported (no colour wheels, no CMY, no `ColorAdd_*`). Small explicit targets are pre-checked against the
+fixture type's attributes (`check_attributes`), and programmer read-back (`verify`, default true) compares
+`ColorRGB_R`, `ColorRGB_G` and `ColorRGB_B` in percent for each targeted fixture (and its cells).
 
 ## gma3_set_position
 
