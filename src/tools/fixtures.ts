@@ -699,11 +699,44 @@ async function fixtureAttributeNames(bridge: Gma3Bridge, fid: string): Promise<{
 }
 
 /**
+ * Convert HSB/HSV (hue 0..360 deg, saturation 0..100 %, brightness 0..100 %) to RGB percentages (0..100 %,
+ * rounded to two decimals). Used by gma3_set_color so HSB requests work on RGB-only fixtures/cells (#150).
+ */
+export function hsbToRgb(hue: number, saturation: number, brightness: number): { red: number; green: number; blue: number } {
+  const s = saturation / 100;
+  const v = brightness / 100;
+  const c = v * s;
+  const h = (((hue % 360) + 360) % 360) / 60;
+  const x = c * (1 - Math.abs((h % 2) - 1));
+  const m = v - c;
+  let r1 = 0;
+  let g1 = 0;
+  let b1 = 0;
+  if (h < 1) [r1, g1, b1] = [c, x, 0];
+  else if (h < 2) [r1, g1, b1] = [x, c, 0];
+  else if (h < 3) [r1, g1, b1] = [0, c, x];
+  else if (h < 4) [r1, g1, b1] = [0, x, c];
+  else if (h < 5) [r1, g1, b1] = [x, 0, c];
+  else [r1, g1, b1] = [c, 0, x];
+  const pct = (u: number) => {
+    const n = Math.round((u + m) * 10000) / 100;
+    return Object.is(n, -0) ? 0 : n;
+  };
+  return { red: pct(r1), green: pct(g1), blue: pct(b1) };
+}
+
+/**
  * Read-only pre-check for small explicit targets: every resolved fixture must list each attribute in
  * its fixture type (fixtureAttributes op). Fails before anything is sent when one does not. Skipped,
  * with a warning, for groups, for targets larger than MAX_PRECHECK_FIXTURES, and on an old plugin.
  */
-function checkFixtureAttributesStep(bridge: Gma3Bridge, resolved: { fixtures: ResolvedFixture[]; total: number }, attributes: string[], warnings: string[]): StepFn {
+function checkFixtureAttributesStep(
+  bridge: Gma3Bridge,
+  resolved: { fixtures: ResolvedFixture[]; total: number },
+  attributes: string[],
+  warnings: string[],
+  onObserved?: (fixtureNames: Set<string>, complete: boolean) => void,
+): StepFn {
   return async () => {
     const name = "check_fixture_attributes";
     const fixtures = resolved.fixtures.filter((f) => f.class === "Fixture" || f.class === "SubFixture");
@@ -731,6 +764,7 @@ function checkFixtureAttributesStep(bridge: Gma3Bridge, resolved: { fixtures: Re
         warnings.push("attribute pre-check skipped: the bridge plugin predates the fixtureAttributes op (needs plugin 0.3.0 or newer)");
         return { name, kind: "read", status: "succeeded", op: "fixtureAttributes", detail: { skipped: "old plugin" } };
       }
+      onObserved?.(info.names, info.complete);
       checked.push({ fixture: ref, attributes: info.names.size, cellsChecked: info.cellsChecked, complete: info.complete });
       for (const a of attributes) {
         if (info.names.has(a.toLowerCase())) continue;
@@ -1100,17 +1134,22 @@ export const registerFixtureTools: RegisterTools = (server, ctx: ToolContext) =>
   server.registerTool(
     "gma3_set_color",
     {
-      title: "Set RGB colour",
+      title: "Set RGB or HSB colour",
       description:
         'Set ColorRGB_R, ColorRGB_G and ColorRGB_B (each 0..100 %) in the programmer: three commands `Attribute "ColorRGB_R" At Absolute Percent <r>` etc., stopping at the first the console rejects (partial result). ' +
+        "Give either red, green and blue (0..100 %), or hue (0..360 deg), saturation (0..100 %) and brightness (0..100 %). " +
+        "HSB input is converted to ColorRGB_R/G/B before sending (RGB-only fixtures and cells reject HSB_Hue even though the attribute definition exists), reported in a convert_hsb step, and read back as RGB percent. " +
         "Target is explicit: `fixtures` OR `use_selection: true`. With `fixtures` the tool sends ClearSelection and then SELECTS exactly those fixtures (the selection changes; previously selected fixtures are not affected unless add_to_selection is true). Never clears programmer values. " +
         "Only the documented ColorRGB_* attributes are supported. Small explicit targets are pre-checked against the fixture type's attributes (check_attributes); after setting, the programmer is read back and each fixture's R, G and B are compared in percent (verify), so a fixture without RGB is a mismatch, not a success. " +
         "Serialised against this server's other mutations only.",
       inputSchema: {
         ...setterShape,
-        red: z.number().describe("Red 0..100 (percent)"),
-        green: z.number().describe("Green 0..100 (percent)"),
-        blue: z.number().describe("Blue 0..100 (percent)"),
+        red: z.number().optional().describe("Red 0..100 (percent). Give red, green and blue, or hue, saturation and brightness."),
+        green: z.number().optional().describe("Green 0..100 (percent)."),
+        blue: z.number().optional().describe("Blue 0..100 (percent)."),
+        hue: z.number().optional().describe("Hue 0..360 (degrees: 0/360 red, 120 green, 240 blue). Give hue, saturation and brightness instead of red, green and blue."),
+        saturation: z.number().optional().describe("Saturation 0..100 (percent)."),
+        brightness: z.number().optional().describe("Brightness / value 0..100 (percent)."),
       },
     },
     async (args) =>
@@ -1118,24 +1157,86 @@ export const registerFixtureTools: RegisterTools = (server, ctx: ToolContext) =>
         const op = "set_color";
         const v = new Validator();
         const t = validateTarget(v, args);
-        const red = v.check(() => percent("red", args.red));
-        const green = v.check(() => percent("green", args.green));
-        const blue = v.check(() => percent("blue", args.blue));
-        const baseTarget = { fixtures: args.fixtures, use_selection: args.use_selection, red: args.red, green: args.green, blue: args.blue };
+        const hasRgb = args.red !== undefined || args.green !== undefined || args.blue !== undefined;
+        const hasHsb = args.hue !== undefined || args.saturation !== undefined || args.brightness !== undefined;
+        let red: number | undefined;
+        let green: number | undefined;
+        let blue: number | undefined;
+        let hsb: { hue: number; saturation: number; brightness: number } | undefined;
+        if (hasRgb && hasHsb) {
+          v.fail("give either red/green/blue or hue/saturation/brightness, not both");
+        } else if (!hasRgb && !hasHsb) {
+          v.fail("give red, green and blue (0..100 %) or hue (0..360 deg), saturation and brightness (0..100 %)");
+        } else if (hasRgb) {
+          red = v.check(() => percent("red", args.red));
+          green = v.check(() => percent("green", args.green));
+          blue = v.check(() => percent("blue", args.blue));
+        } else {
+          const hue = v.check(() => finiteNumber("hue", args.hue, { min: 0, max: 360 }));
+          const saturation = v.check(() => percent("saturation", args.saturation));
+          const brightness = v.check(() => percent("brightness", args.brightness));
+          if (hue !== undefined && saturation !== undefined && brightness !== undefined) {
+            hsb = { hue, saturation, brightness };
+            ({ red, green, blue } = hsbToRgb(hue, saturation, brightness));
+          }
+        }
+        const baseTarget: Record<string, unknown> = {
+          fixtures: args.fixtures,
+          use_selection: args.use_selection,
+          ...(hasHsb ? { hue: args.hue, saturation: args.saturation, brightness: args.brightness } : { red: args.red, green: args.green, blue: args.blue }),
+        };
         if (!v.ok || !t || red === undefined || green === undefined || blue === undefined) return validationFailure(op, baseTarget, v.errors);
         const channels: Array<[string, string, number]> = [
           ["set_red", "ColorRGB_R", red],
           ["set_green", "ColorRGB_G", green],
           ["set_blue", "ColorRGB_B", blue],
         ];
-        const target = { ...t.target, red, green, blue, unit: "percent" };
+        const target: Record<string, unknown> = {
+          ...t.target,
+          ...(hsb ? { hue: hsb.hue, saturation: hsb.saturation, brightness: hsb.brightness } : {}),
+          red,
+          green,
+          blue,
+          unit: "percent",
+        };
         const verify = args.verify !== false;
         const preCheck = args.check_attributes !== false;
         return ctx.mutations.run(async () => {
           const warnings: string[] = [];
           const resolved = { fixtures: [] as ResolvedFixture[], total: 0 };
+          const hsbObserved = { checked: 0, withoutHsb: 0, complete: true };
           const plan = targetSteps(bridge, t, warnings, resolved);
-          if (preCheck && t.selection !== null) plan.splice(1, 0, { name: "check_fixture_attributes", run: checkFixtureAttributesStep(bridge, resolved, channels.map((c) => c[1]), warnings) });
+          if (preCheck && t.selection !== null) {
+            plan.splice(1, 0, {
+              name: "check_fixture_attributes",
+              run: checkFixtureAttributesStep(bridge, resolved, channels.map((c) => c[1]), warnings, (names, complete) => {
+                hsbObserved.checked++;
+                if (!complete) hsbObserved.complete = false;
+                if (!names.has("hsb_hue") || !names.has("hsb_saturation") || !names.has("hsb_brightness")) hsbObserved.withoutHsb++;
+              }),
+            });
+          }
+          let conversion: Record<string, unknown> | undefined;
+          if (hsb) {
+            const h = hsb;
+            const rgb = { red, green, blue };
+            plan.push({
+              name: "convert_hsb",
+              run: async () => {
+                const reason =
+                  hsbObserved.checked > 0 && hsbObserved.withoutHsb === hsbObserved.checked && hsbObserved.complete
+                    ? "target fixtures have ColorRGB_R/G/B and no HSB channels"
+                    : hsbObserved.checked > 0 && hsbObserved.withoutHsb > 0
+                      ? `${hsbObserved.withoutHsb} of ${hsbObserved.checked} checked fixture(s) lack HSB channels`
+                      : hsbObserved.checked > 0
+                        ? "gma3_set_color sets and verifies ColorRGB_R/G/B"
+                        : "converted to ColorRGB_R/G/B (fixture HSB channels were not pre-checked)";
+                const note = `converted HSB(${formatValue(h.hue)} deg, ${formatValue(h.saturation)}%, ${formatValue(h.brightness)}%) to ColorRGB_R/G/B (${formatValue(rgb.red)}%, ${formatValue(rgb.green)}%, ${formatValue(rgb.blue)}%): ${reason}`;
+                conversion = { from: h, to: rgb, attributes: ["ColorRGB_R", "ColorRGB_G", "ColorRGB_B"], reason, note };
+                return { name: "convert_hsb", kind: "read", status: "succeeded", detail: conversion };
+              },
+            });
+          }
           for (const [name, attr, val] of channels) plan.push({ name, run: () => commandStep(bridge, name, attributeCommand(attr, val, "Percent")) });
           const { steps } = await runSteps(plan);
           const setNames = ["set_red", "set_green", "set_blue"];
@@ -1154,7 +1255,7 @@ export const registerFixtureTools: RegisterTools = (server, ctx: ToolContext) =>
             programmerValuesChanged: anySucceeded(steps, setNames),
             verification: rb.verification,
             readBackSteps: rb.readBackSteps,
-            extra: { attributes: ["ColorRGB_R", "ColorRGB_G", "ColorRGB_B"], ...rb.extra },
+            extra: { attributes: ["ColorRGB_R", "ColorRGB_G", "ColorRGB_B"], ...(conversion ? { conversion } : {}), ...rb.extra },
           });
         });
       }),
