@@ -1,6 +1,6 @@
 import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { registerFixtureTools, attributeCommand, formatValue } from "../src/tools/fixtures.ts";
+import { registerFixtureTools, attributeCommand, formatValue, hsbToRgb } from "../src/tools/fixtures.ts";
 import { startHarness, type Harness } from "./helpers/tool-harness.ts";
 import { SILENT } from "./helpers/fake-bridge.ts";
 
@@ -453,6 +453,104 @@ test("set_color: on a plugin without the programmer op, an accepted command is n
   assert.equal(result.verification.status, "unavailable");
   assert.match(result.summary, /read-back unavailable/);
   assert.match(result.verification.detail, /predates the programmer op/);
+});
+
+test("hsbToRgb: standard primaries, secondaries, greys, 360 wrap and midtones (#150)", () => {
+  assert.deepEqual(hsbToRgb(0, 100, 100), { red: 100, green: 0, blue: 0 });
+  assert.deepEqual(hsbToRgb(360, 100, 100), { red: 100, green: 0, blue: 0 });
+  assert.deepEqual(hsbToRgb(120, 100, 100), { red: 0, green: 100, blue: 0 });
+  assert.deepEqual(hsbToRgb(240, 100, 100), { red: 0, green: 0, blue: 100 });
+  assert.deepEqual(hsbToRgb(60, 100, 100), { red: 100, green: 100, blue: 0 });
+  assert.deepEqual(hsbToRgb(180, 100, 100), { red: 0, green: 100, blue: 100 });
+  assert.deepEqual(hsbToRgb(300, 100, 100), { red: 100, green: 0, blue: 100 });
+  assert.deepEqual(hsbToRgb(0, 0, 100), { red: 100, green: 100, blue: 100 });
+  assert.deepEqual(hsbToRgb(180, 50, 0), { red: 0, green: 0, blue: 0 });
+  assert.deepEqual(hsbToRgb(30, 50, 80), { red: 80, green: 60, blue: 40 });
+});
+
+test("set_color: HSB input converts to ColorRGB_R/G/B on RGB-only cells, records the conversion step, and verifies RGB (#150)", async () => {
+  const st = script({
+    fixtureAttributes: {
+      "501": ["Dimmer"],
+      "501.1": ["Dimmer", "ColorRGB_R", "ColorRGB_G", "ColorRGB_B"],
+      "501.2": ["Dimmer", "ColorRGB_R", "ColorRGB_G", "ColorRGB_B"],
+    },
+    programmer: {
+      scanned: [{ subfixtureIndex: 20, fid: "501", name: "Festoon", attributes: ["Dimmer"] }],
+      rows: [],
+      byFixture: {
+        "Fixture 501": {
+          scanned: [
+            { subfixtureIndex: 20, fid: "501", name: "Festoon", rootFid: "501", attributes: ["Dimmer"] },
+            { subfixtureIndex: 21, fid: "None", name: "[Cell 1]", rootFid: "501", attributes: ["Dimmer", "ColorRGB_R", "ColorRGB_G", "ColorRGB_B"] },
+          ],
+          rows: [
+            row("None", 21, "ColorRGB_R", 80, { fixture: "[Cell 1]" }),
+            row("None", 21, "ColorRGB_G", 60, { fixture: "[Cell 1]" }),
+            row("None", 21, "ColorRGB_B", 40, { fixture: "[Cell 1]" }),
+          ],
+        },
+      },
+    },
+  });
+  resolveTo(st, [{ fid: "501" }]);
+  const { result, isError } = await h.callJson("gma3_set_color", { fixtures: "501", hue: 30, saturation: 50, brightness: 80 });
+  assert.equal(isError, false, result.summary);
+  assert.equal(result.outcome, "succeeded");
+  assert.equal(result.verification.status, "matched");
+  assert.deepEqual(h.fake.commands, [
+    "ClearSelection",
+    "Fixture 501",
+    'Attribute "ColorRGB_R" At Absolute Percent 80',
+    'Attribute "ColorRGB_G" At Absolute Percent 60',
+    'Attribute "ColorRGB_B" At Absolute Percent 40',
+  ]);
+  const convStep = result.steps.find((s: { name: string }) => s.name === "convert_hsb");
+  assert.ok(convStep, "convert_hsb step recorded");
+  assert.equal(convStep.kind, "read");
+  assert.equal(convStep.status, "succeeded");
+  assert.match(convStep.detail.note, /ColorRGB_R\/G\/B/);
+  assert.match(convStep.detail.note, /no HSB channels/);
+  assert.deepEqual(result.conversion.from, { hue: 30, saturation: 50, brightness: 80 });
+  assert.deepEqual(result.conversion.to, { red: 80, green: 60, blue: 40 });
+  assert.equal(result.target.hue, 30);
+  assert.equal(result.target.red, 80);
+});
+
+test("set_color: HSB validation refuses mixed RGB+HSB, partial HSB, and out-of-range HSB before sending anything (#150)", async () => {
+  for (const bad of [
+    {},
+    { red: 100, green: 0, blue: 0, hue: 0, saturation: 100, brightness: 100 },
+    { red: 50, hue: 120 },
+    { hue: 120, saturation: 100 },
+    { hue: -1, saturation: 100, brightness: 100 },
+    { hue: 361, saturation: 100, brightness: 100 },
+    { hue: 120, saturation: 101, brightness: 100 },
+    { hue: 120, saturation: 100, brightness: -5 },
+  ]) {
+    script({ selectionCount: 1 });
+    const { isError } = await h.callJson("gma3_set_color", { use_selection: true, ...bad });
+    assert.equal(isError, true, JSON.stringify(bad));
+    assert.deepEqual(h.fake.commands, [], JSON.stringify(bad));
+  }
+});
+
+test("set_color: HSB on a fixture without RGB fails pre-check and skips conversion; first-command failure is failed not partial (#150)", async () => {
+  const st = script({ fixtureAttributes: { "601": ["Dimmer"] } });
+  resolveTo(st, [{ fid: "601" }]);
+  const refused = await h.callJson("gma3_set_color", { fixtures: "601", hue: 240, saturation: 100, brightness: 100 });
+  assert.equal(refused.isError, true);
+  assert.equal(refused.result.outcome, "failed");
+  assert.deepEqual(h.fake.commands, []);
+  const skipped = refused.result.steps.find((s: { name: string }) => s.name === "convert_hsb");
+  assert.equal(skipped?.status, "skipped");
+
+  // With use_selection, convert_hsb is a read step, so if set_red fails the outcome is failed (not partial).
+  script({ selectionCount: 1 }, () => "Failed");
+  const failedFirst = await h.callJson("gma3_set_color", { use_selection: true, hue: 120, saturation: 100, brightness: 100 });
+  assert.equal(failedFirst.isError, true);
+  assert.equal(failedFirst.result.outcome, "failed");
+  assert.deepEqual(h.fake.commands, ['Attribute "ColorRGB_R" At Absolute Percent 0']);
 });
 
 // ---------------------------------------------------------------------------
