@@ -562,7 +562,7 @@ end
 -------------------------------------------------------------------------------
 
 local r = request("ping")
-check("ping reports bridge 0.30.0", r.ok and r.result.bridgeVersion == "0.59.0", J(r))
+check("ping reports bridge 0.30.0", r.ok and r.result.bridgeVersion == "0.60.0", J(r))
 
 r = request("patch.state")
 check("patch.state at Root: copy closed, stages listed", r.ok and r.result.destination == "Root" and r.result.copyOpen == false and r.result.atRoot == true and r.result.stages[1] == "Stage 1" and r.result.modal == false, J(r))
@@ -956,6 +956,83 @@ r = request("patch.library", { file = "Test@Two_Break@rev1.gdtf" })
 check("inShow matches a type whose name has spaces where the file name has underscores",
   r.ok and r.result.total == 1 and #r.result.entries[1].inShow == 1 and r.result.entries[1].inShow[1].name == "Two Break", J(r))
 table.remove(LIBFILES[4])
+
+-- #151 (bridge 0.60.0): GDTF header reading (both Stored and Deflate zips) for name, manufacturer, GUID, modes and inShow.
+do
+  local function makeZip(entryName, compBytes, uncompLen, method, crc)
+    local lh = string.pack("<I4I2I2I2I2I2I4I4I4I2I2", 0x04034b50, 20, 0, method, 0, 0, crc, #compBytes, uncompLen, #entryName, 0) .. entryName .. compBytes
+    local cdOff = #lh
+    local cd = string.pack("<I4I2I2I2I2I2I2I4I4I4I2I2I2I2I2I4I4", 0x02014b50, 20, 20, 0, method, 0, 0, crc, #compBytes, uncompLen, #entryName, 0, 0, 0, 0, 0, 0) .. entryName
+    local eocd = string.pack("<I4I2I2I2I2I4I4I2", 0x06054b50, 0, 0, 1, 1, #cd, cdOff, 0)
+    return lh .. cd .. eocd
+  end
+  local function fromHex(h)
+    return (h:gsub("%x%x", function(b) return string.char(tonumber(b, 16)) end))
+  end
+
+  -- 1) Stored GDTF whose file name differs from its FixtureType Name and Manufacturer.
+  local storedXml = '<?xml version="1.0" encoding="UTF-8"?><GDTF DataVersion="1.2"><FixtureType Name="Stored Spot 90" ShortName="SS90" Manufacturer="Stored Corp" FixtureTypeID="aaaa1111-2222-3333-4444-555566667777"><DMXModes><DMXMode Name="8ch"/></DMXModes></FixtureType></GDTF>'
+  local storedFile = "OtherVendor@File_Slug@v1.gdtf"
+  local fS = assert(io.open(LIBDIR .. "/user/" .. storedFile, "wb"))
+  fS:write(makeZip("description.xml", storedXml, #storedXml, 0, 0))
+  fS:close()
+
+  -- 2) Real zlib Deflate-compressed GDTF (dynamic Huffman + back-references + comment before FixtureType).
+  local defHex = "8d514d4fc24010bdf32bc63d785bfbc157896d49b0144c440f45f13aec0eb4d1ed927621f0ef5d0a11a231f1386fde7bf35e261ceed527eca8aa0b5d46ccbb73195029b42cca75c45ee7290fd8306e8593649e428206df2e549fc52d80f0867308d3626fb615cd0f1b82675414b107ad149586e4cbd6309861b95da13872aa88a5f841cc8981f3c6e1b73833b82618112af00277c120cb75654ebb236ac19f9ed9743c4d32782ad6b9b1e11924548baad898266d63758b6a730f0bac73507a674990134a0657f71f13dbccf3fd76bbd3e1dd6eafc7fbfd20e08301225f2e85909268b572dda6ba8d9eccde675a527d1a2fc0b9c708eb4280d7133983096945a63a5854cb038b43e7ccfd433bde1b2a2549f03bff907f8f4d94d0b9ea64dfe71cff17b7be00"
+  local defFile = "Alias@Short_File@2026.gdtf"
+  local fD = assert(io.open(LIBDIR .. "/user/" .. defFile, "wb"))
+  fD:write(makeZip("description.xml", fromHex(defHex), 494, 8, 0xa5e905e0))
+  fD:close()
+
+  LIBFILES[4][#LIBFILES[4] + 1] = storedFile
+  LIBFILES[4][#LIBFILES[4] + 1] = defFile
+  local types = console.live.FixtureTypes.kids
+  -- Add show types matching: (a) stored GDTF by FixtureType Name + Manufacturer, (b) deflated GDTF by GUID even though renamed in show.
+  types[#types + 1] = ftype(91, "Stored Spot 90", { MODE1 }, "Stored Corp")
+  types[#types + 1] = ftype(92, "Renamed In Show", { MODE1 }, "Different Maker")
+  types[#types].pv.GUID = "112233445566778899AABBCCDDEEFF00"
+
+  r = request("patch.library", { file = storedFile })
+  local es = r.ok and r.result.entries[1]
+  check("stored GDTF header supplies name, manufacturer, guid, modes and matches inShow by type name (#151)",
+    r.ok and es.name == "Stored Spot 90" and es.manufacturer == "Stored Corp" and es.shortName == "SS90"
+    and es.guid == "aaaa1111-2222-3333-4444-555566667777" and es.modesKnown and es.modes[1] == "8ch"
+    and #es.inShow == 1 and es.inShow[1].no == 91 and es.inShow[1].name == "Stored Spot 90", J(r))
+
+  r = request("patch.library", { file = defFile })
+  local ed = r.ok and r.result.entries[1]
+  check("deflate-compressed GDTF header decodes FixtureType, modes, XML entities, skips comments and matches inShow by GUID (#151)",
+    r.ok and ed.name == "Stage Beam 180W" and ed.manufacturer == "SHEHDS Lighting" and ed.shortName == "Beam180"
+    and ed.description == "Beam & Wash moving head" and ed.guid == "11223344-5566-7788-99aa-bbccddeeff00"
+    and ed.modesKnown and ed.modes[1] == "Basic 16ch" and ed.modes[2] == "Extended 24ch"
+    and #ed.inShow == 1 and ed.inShow[1].no == 92 and ed.inShow[1].name == "Renamed In Show", J(r))
+
+  r = request("patch.library", { query = "stage beam", headers = false })
+  local ec = r.ok and r.result.entries[1]
+  check("compact GDTF search finds by GDTF header name and matches inShow without returning header fields (#151)",
+    r.ok and r.result.total == 1 and ec.file == defFile and ec.name == nil and ec.modes == nil
+    and #ec.inShow == 1 and ec.inShow[1].no == 92, J(r))
+
+  -- 3) Corrupt GDTF zip falls back to file-name matching and reports headerError without crashing.
+  local badFile = "Test@Two_Break@corrupt.gdtf"
+  local fB = assert(io.open(LIBDIR .. "/user/" .. badFile, "wb"))
+  fB:write("not a zip file at all!")
+  fB:close()
+  LIBFILES[4][#LIBFILES[4] + 1] = badFile
+  r = request("patch.library", { file = badFile })
+  local eb = r.ok and r.result.entries[1]
+  check("corrupt GDTF reports headerError and falls back to file-name inShow match (#151)",
+    r.ok and eb.headerError == "not a zip file" and eb.modesKnown == false and #eb.inShow == 1 and eb.inShow[1].name == "Two Break", J(r))
+  table.remove(LIBFILES[4])
+  os.remove(LIBDIR .. "/user/" .. badFile)
+
+  table.remove(types)
+  table.remove(types)
+  table.remove(LIBFILES[4])
+  table.remove(LIBFILES[4])
+  os.remove(LIBDIR .. "/user/" .. storedFile)
+  os.remove(LIBDIR .. "/user/" .. defFile)
+end
 r = request("patch.library", { file = "generic@dimmer.pxml" })
 check("patch.library file is an exact lookup", r.ok and r.result.total == 1 and r.result.entries[1].file == "generic@dimmer.pxml", J(r))
 r = request("patch.library", { sources = { "nowhere" } })

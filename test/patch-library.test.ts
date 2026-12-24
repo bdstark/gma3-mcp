@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { startHarness, type Harness } from "./helpers/tool-harness.js";
 import { BridgeReplyError } from "./helpers/fake-bridge.js";
-import { LIBRARY_MAX_CHARS, registerPatchTools } from "../src/tools/patch.js";
+import { LIBRARY_MAX_CHARS, matchingTypes, registerPatchTools, sameGuid } from "../src/tools/patch.js";
 
 /**
  * SU-03 tools (gma3_patch_library, gma3_patch_import, gma3_patch_remove_type) against a fake bridge: the copy
@@ -503,6 +503,64 @@ test("gma3_patch_remove_type: a type fixtures use is refused before anything is 
     assert.ok(!ops().includes("patch.enter"));
     const r = await h.callJson("gma3_patch_remove_type", { type: "Spare" });
     assert.match(r.result.validationErrors.join(" "), /exclusive must be true/);
+  } finally {
+    await h.close();
+  }
+});
+
+test("sameGuid and matchingTypes match GDTF header name/manufacturer and GUID, falling back to file model (#151)", () => {
+  assert.equal(sameGuid("11223344-5566-7788-99aa-bbccddeeff00", "112233445566778899AABBCCDDEEFF00"), true);
+  assert.equal(sameGuid("00000000-0000-0000-0000-000000000000", "00000000-0000-0000-0000-000000000000"), false);
+  assert.equal(sameGuid("", ""), false);
+  const showTypes = [
+    ty(1, "Stage Beam 180W", "SHEHDS Lighting", "AAAABBBB-CCCC-DDDD-EEEE-FFFFFFFFFFFF"),
+    ty(2, "Custom Renamed", "Other", "11223344-5566-7788-99AA-BBCCDDEEFF00"),
+  ];
+  // Header name/manufacturer match even when file model differs.
+  assert.deepEqual(
+    matchingTypes(showTypes, { manufacturer: "SHEHDS Lighting", model: "File_Slug", name: "Stage Beam 180W" }).map((t) => t.no),
+    [1],
+  );
+  // GUID match even when both name and manufacturer were changed in the show.
+  assert.deepEqual(
+    matchingTypes(showTypes, { manufacturer: "SHEHDS", model: "File_Slug", name: "Unrelated", guid: "112233445566778899aabbccddeeff00" }).map((t) => t.no),
+    [2],
+  );
+  // File-name model fallback when no header name is present.
+  assert.deepEqual(
+    matchingTypes(showTypes, { manufacturer: "SHEHDS_Lighting", model: "Stage_Beam_180W" }).map((t) => t.no),
+    [1],
+  );
+});
+
+test("gma3_patch_import refuses duplicate GDTF matched by GUID even when renamed in show, unless allow_duplicate: true (#151)", async () => {
+  const { h, w, ops } = await setup();
+  w.library.push({
+    source: "user",
+    file: "Alias@Slug@2026.gdtf",
+    format: "gdtf",
+    manufacturer: "SHEHDS Lighting",
+    model: "Slug",
+    name: "Stage Beam 180W",
+    guid: "11223344-5566-7788-99aa-bbccddeeff00",
+    modes: ["Basic"],
+    modesKnown: true,
+    verified: true,
+    set: false,
+  } as (typeof w.library)[number]);
+  w.live.push(ty(4, "Renamed Beam", "Other Maker", "112233445566778899AABBCCDDEEFF00"));
+  w.creates["Alias@Slug@2026.gdtf"] = [["SHEHDS Lighting", "Stage Beam 180W"]];
+  try {
+    const refused = await h.callJson("gma3_patch_import", { file: "Alias@Slug@2026.gdtf", exclusive: true });
+    assert.equal(refused.isError, true);
+    assert.equal(refused.result.outcome, "failed");
+    assert.match(refused.result.summary, /already has type 4 "Renamed Beam".*allow_duplicate/);
+    assert.ok(!ops().includes("patch.enter"));
+
+    const allowed = await h.callJson("gma3_patch_import", { file: "Alias@Slug@2026.gdtf", allow_duplicate: true, exclusive: true });
+    assert.equal(allowed.isError, false, JSON.stringify(allowed.result, null, 2));
+    assert.equal(allowed.result.verification.status, "matched");
+    assert.equal(allowed.result.type.name, "Stage Beam 180W");
   } finally {
     await h.close();
   }
