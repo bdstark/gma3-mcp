@@ -452,6 +452,15 @@ the reference first:
 The guard does not cover `gma3_lua`: a script that calls `ObjectList` with an executor range still hangs the console.
 Evidence: [probes/objectlist-hang-macos-2.5.1.md](probes/objectlist-hang-macos-2.5.1.md).
 
+### Recipe-line ranges (plugin v0.60.0)
+
+`Sequence 22 Cue 9 + 156 + 281.1 + 282.001 Part 0.1 Thru 0.9` froze onPC 2.5.1.1 on 2026-12-25 (macOS) with the same signs as
+the executor ranges above (`watchdog_status` `DataBase;Graphics;`, no answer from the bridge). Which part of the request hangs was
+not isolated; `Cue 2 + 21 + ... Part 0.Thru` answers normally. The same ops therefore refuse, with `[unsafe-range]` and before
+any console call, every range or list that uses a `part.line` number (`Part 0.1 Thru 0.9`, `Part 0.1 + 0.2`). Use
+`Part 0.Thru` for all lines, a single `Part 0.3`, or `gma3_list_children` on `Sequence S Cue C Part 0`. `gma3_command` and
+`gma3_lua` are not covered.
+
 ### Preset ranges (plugin v0.46.0)
 
 On onPC 2.5.1, `ObjectList` answers an empty list, without an error, for a preset range whose end names the pool
