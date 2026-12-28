@@ -157,7 +157,7 @@ local my_handle     = select(4, ...)
 local socket = require("socket")
 local json   = require("json")
 
-local VERSION      = "0.59.0"
+local VERSION      = "0.60.0"
 local DEFAULT_PORT = 9800
 -- Execution policy defaults for the "lua" op (see header). Changed per start with the
 -- "luatime=<ms>" / "luasteps=<n>" tokens, or at runtime with "lua on|off".
@@ -513,9 +513,35 @@ local function presetRangePlan(ref)
   return items
 end
 
+-- Ranges and lists of recipe lines ("... Part 0.1 Thru 0.9") never reach ObjectList (bridge 0.60.0).
+-- "Sequence 22 Cue 9 + 156 + 281.1 + 282.001 Part 0.1 Thru 0.9" froze onPC 2.5.1.1 on 2026-12-25 with the signs of
+-- the executor-range hang above (watchdog "DataBase;Graphics;"). "Part 0.Thru" (all lines of a part) is safe, also
+-- after a '+' list of cues. Which part of the request hangs was not isolated, so every list or range that starts from
+-- or ends at a "part.line" number is refused.
+local function refuseRecipeLineRange(ref)
+  local inPart, dotted, listOp = false, false, false
+  for _, t in ipairs(refTokens(ref)) do
+    if t.kind == "word" and isPrefixOf(t.lower, "part", 3) then
+      inPart, dotted, listOp = true, false, false
+    elseif inPart then
+      if isThruWord(t) or (t.kind == "symbol" and (t.text == "+" or t.text == "-" or t.text == ",")) then
+        listOp = true
+      elseif t.kind == "number" then
+        if t.text:match("^%d+%.%d") then dotted = true end
+      elseif t.kind == "word" then
+        inPart = false
+      end
+      if dotted and listOp then
+        error(string.format("[unsafe-range] '%s' names several recipe lines by number. ObjectList over such a range can hang onPC 2.5.1 for good (the console must be relaunched); read all lines of a part with \"Part 0.Thru\", or with the children op on \"Sequence S Cue C Part 0\"", ref), 0)
+      end
+    end
+  end
+end
+
 -- ObjectList for one reference, with page/executor lists and pool-qualified preset lists expanded into
--- single lookups.
+-- single lookups, and recipe-line ranges refused.
 function objectList(ref)
+  if type(ref) == "string" then refuseRecipeLineRange(ref) end
   local presets = presetRangePlan(ref)
   if presets then
     local out = {}

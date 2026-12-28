@@ -1600,7 +1600,7 @@ do
   r = request("feedback.read", {}, nil, C)
   check("feedback.read without items is refused with a code", r.ok == false and r.code == "no-items", r.error)
   r = request("feedback.read", { readers = { "commandText", "lastCommand", "blind", "solo", "page", "freeze", "selectedSequence", "previewBar", "sequenceActive" }, displays = { 1, 2, 9 }, executors = { 201, 202 }, sequences = { 5, 6 } }, nil, C)
-  check("feedback.read answers with Lua disabled", r.ok and r.result.atomic == false and r.result.epoch == 1 and r.result.bridgeVersion == "0.59.0" and r.result.module.version == feedbackModule.VERSION and r.result.identity.showFile == "mcp-test-disposable", J(r))
+  check("feedback.read answers with Lua disabled", r.ok and r.result.atomic == false and r.result.epoch == 1 and r.result.bridgeVersion == "0.60.0" and r.result.module.version == feedbackModule.VERSION and r.result.identity.showFile == "mcp-test-disposable", J(r))
   local by = {}
   if r.ok then for _, it in ipairs(r.result.items) do by[it.key] = it end end
   check("feedback.read: command text and last command are raw observations", by.commandText and by.commandText.value == "Store " and by.lastCommand.value == "Go+ Sequence 5 : OK" and by.lastCommand.note:find("not confirmation"), J(by.lastCommand))
@@ -1713,7 +1713,7 @@ do
   end
   local C = { id = 71 }
   r = request("feedback.context", { executors = { 201, 202 } }, nil, C)
-  check("feedback.context answers with Lua and input disabled", r.ok and r.result.bridgeVersion == "0.59.0" and r.result.module.version == feedbackModule.VERSION and r.result.atomic == false and r.result.generation == 1 and r.result.generationChanged == false and r.result.identity.showFile == "mcp-test-disposable" and r.result.identity.dataPool.name == "Default", J(r))
+  check("feedback.context answers with Lua and input disabled", r.ok and r.result.bridgeVersion == "0.60.0" and r.result.module.version == feedbackModule.VERSION and r.result.atomic == false and r.result.generation == 1 and r.result.generationChanged == false and r.result.identity.showFile == "mcp-test-disposable" and r.result.identity.dataPool.name == "Default", J(r))
   check("feedback.context: authoritative display, bank/page, slots with availability and value", r.ok and r.result.authoritativeDisplay.rule == "configured" and r.result.encoder.value.bank.name == "Color" and r.result.encoder.value.page.name == "RGB" and r.result.slots.value.slots[1].name == "ColorRGB_R" and r.result.slots.value.slots[1].availability == "available" and r.result.slots.value.slots[1].absolute == 50 and r.result.slots.value.slots[1].unit == "None" and r.result.slots.value.slots[2].valueState == "empty" and r.result.executorPage.no == 1, J(r.result.slots))
   check("feedback.context: executor targets with functions, level and playback-target status", r.ok and #r.result.executors == 2 and r.result.executors[1].value.functions.keyPress == "Temp" and r.result.executors[1].value.level.value == 100 and r.result.executors[1].value.playbackTarget == true and r.result.executors[2].value.empty == true and r.result.executors[2].value.reserved == nil, J(r.result.executors))
   check("feedback.context: nested fields survive the serialiser depth bound", r.ok and type(r.result.slots.value.slots[1].feature) == "string" and type(r.result.executors[1].value.assigned.name) == "string")
@@ -2398,6 +2398,37 @@ do
   r = request("set", { ref = "Exec 1.180 Thru 1.181", property = "Width", value = "2" })
   check("set: an Executor range is refused before anything is read or written", r.ok == false and r.error:find("[unsafe-range]", 1, true) ~= nil and #calls == 0, J({ r, calls }))
 
+  ObjectList = savedObjectList
+end
+
+-------------------------------------------------------------------------------
+-- Ranges of recipe lines are refused (bridge 0.60.0): "... Part 0.1 Thru 0.9" froze onPC 2.5.1.1 on 2026-12-25.
+-------------------------------------------------------------------------------
+do
+  local calls = {}
+  local savedObjectList = ObjectList
+  ObjectList = function(ref) calls[#calls + 1] = ref; return { { name = "Line", GetClass = function() return "StandardRecipe" end } } end
+  for _, ref in ipairs({
+    "Sequence 22 Cue 9 + 156 + 281.1 + 282.001 Part 0.1 Thru 0.9", "Sequence 22 Cue 9 Part 0.1 Thru 0.9",
+    "Sequence 22 Cue 9 Part 0.1 Thru", "Sequence 22 Cue 9 Part 0.1 Thru 9", "Sequence 22 Cue 9 part 0.1T0.9",
+    "Sequence 22 Cue 9 Part 0.1 + 0.2", "Sequence 22 Cue 9 Par 0.1 - 0.2",
+    "Sequence 22 Cue 9 Part 0.1 + Sequence 22 Cue 10 Part 0.1",
+  }) do
+    for _, op in ipairs({ "objects", "children", "object" }) do
+      calls = {}
+      r = request(op, { ref = ref })
+      check(op .. ": refuses the recipe-line range '" .. ref .. "' without calling ObjectList", r.ok == false and r.error:find("[unsafe-range]", 1, true) ~= nil and #calls == 0, J({ r, calls }))
+    end
+  end
+  for _, ref in ipairs({
+    "Sequence 22 Cue Thru Part 0.Thru", "Sequence 22 Cue 2 + 21 + 91 Part 0.Thru", "Sequence 22 Cue 9 Part 0.3",
+    "Sequence 22 Cue 281.1 Thru 282.001 Part 0", "Sequence 22 Cue 9 Part 0 Thru 2", "Sequence 22 Cue 1.5 Thru 3.5",
+    "Sequence 22 Cue 9 Part 1 + Cue 3.5", 'Sequence "Part 0.1 Thru 0.9"', "Fixture 501.1 Thru 501.3",
+  }) do
+    calls = {}
+    r = request("objects", { ref = ref })
+    check("objects: '" .. ref .. "' goes to ObjectList unchanged", r.ok and #calls == 1 and calls[1] == ref, J({ r, calls }))
+  end
   ObjectList = savedObjectList
 end
 
